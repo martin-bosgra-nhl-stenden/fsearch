@@ -214,6 +214,7 @@ test_clipboard(FsearchDatabaseIndexStore *store, gint *generation,
     g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
     g_autoptr(GCancellable) cancel = g_cancellable_new();
     ClipboardTest test = {.loop = loop};
+    g_autoptr(GBytes) snapshot = test_snapshot(store, generation, selected);
     for (guint files = 0; files <= 1; files++) {
         fsearch_clipboard_content_collect_async(store, VIEW_ID, selected,
             *generation, generation, files, cancel, test_clipboard_ready, &test);
@@ -251,6 +252,27 @@ test_clipboard(FsearchDatabaseIndexStore *store, gint *generation,
         else {
             test_clipboard_transfer(test.clipboard, "text/plain;charset=utf-8");
         }
+        ClipboardTest from_snapshot = {.loop = loop};
+        fsearch_clipboard_content_copy_snapshot_async(snapshot,
+            files ? FSEARCH_CLIPBOARD_FILES : FSEARCH_CLIPBOARD_FULL_PATH,
+            NULL, test_clipboard_ready, &from_snapshot);
+        g_main_loop_run(loop);
+        g_assert_no_error(from_snapshot.error);
+        g_assert_nonnull(from_snapshot.clipboard);
+        g_assert_cmpuint(fsearch_clipboard_content_get_count(from_snapshot.clipboard), ==, count);
+        const char *formats[] = {"text/uri-list", "x-special/gnome-copied-files", "text/plain;charset=utf-8"};
+        for (guint i = 0; i < G_N_ELEMENTS(formats); i++) {
+            const GBytes *direct = fsearch_clipboard_content_get_data(test.clipboard, formats[i]);
+            const GBytes *menu = fsearch_clipboard_content_get_data(from_snapshot.clipboard, formats[i]);
+            if (direct) {
+                g_assert_nonnull(menu);
+                g_assert_true(g_bytes_equal(direct, menu));
+            }
+            else {
+                g_assert_null(menu);
+            }
+        }
+        fsearch_clipboard_content_free(from_snapshot.clipboard);
         g_clear_pointer(&test.clipboard, fsearch_clipboard_content_free);
     }
     fsearch_clipboard_content_collect_async(store, VIEW_ID, selected,

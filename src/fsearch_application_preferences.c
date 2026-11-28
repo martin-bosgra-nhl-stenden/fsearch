@@ -25,18 +25,35 @@ prefs_save(Prefs *p) {
     return FALSE;
 }
 
+static const char *
+include_path_from_row(GObject *row) {
+    FsearchDatabaseInclude *include = g_object_get_data(row, "include");
+    const char *original = fsearch_database_include_get_path(include);
+    const char *text = gtk_editable_get_text(g_object_get_data(row, "include-path"));
+    g_autofree char *display = g_filename_display_name(original);
+    return g_str_equal(text, display) ? original : text;
+}
+
+static const char *
+exclude_pattern_from_row(GObject *row) {
+    FsearchDatabaseExclude *exclude = g_object_get_data(row, "exclude");
+    const char *original = fsearch_database_exclude_get_pattern(exclude);
+    const char *text = gtk_editable_get_text(g_object_get_data(row, "pattern"));
+    g_autofree char *display = g_utf8_make_valid(original, -1);
+    return g_str_equal(text, display) ? original : text;
+}
+
 static void apply_preferences(GtkButton *button, gpointer data) {
     (void)button; Prefs *p = data;
     g_autoptr(FsearchDatabaseIncludeManager) includes = fsearch_database_include_manager_new();
     g_autoptr(FsearchDatabaseExcludeManager) excludes = fsearch_database_exclude_manager_new();
+    g_autoptr(GPtrArray) include_rules = g_ptr_array_new_with_free_func((GDestroyNotify)fsearch_database_include_unref);
+    g_autoptr(GPtrArray) exclude_rules = g_ptr_array_new_with_free_func((GDestroyNotify)fsearch_database_exclude_unref);
     for (guint i = 0; i < p->rows->len; i++) {
         GtkWidget *row = g_ptr_array_index(p->rows, i);
         FsearchDatabaseInclude *old = g_object_get_data(G_OBJECT(row), "include");
         GtkEditable *entry = g_object_get_data(G_OBJECT(row), "include-path");
-        const char *path = gtk_editable_get_text(entry);
-        const char *original = fsearch_database_include_get_path(old);
-        g_autofree char *display = g_filename_display_name(original);
-        if (g_str_equal(path, display)) path = original;
+        const char *path = include_path_from_row(G_OBJECT(row));
         if (!g_path_is_absolute(path)) {
             adw_preferences_dialog_add_toast(p->dialog, adw_toast_new(_("An absolute path is required.")));
             gtk_widget_grab_focus(GTK_WIDGET(entry));
@@ -57,15 +74,12 @@ static void apply_preferences(GtkButton *button, gpointer data) {
             return;
         }
         fsearch_database_include_manager_add(includes, include);
+        g_ptr_array_add(include_rules, g_steal_pointer(&include));
     }
     for (guint i = 0; i < p->excluded_rows->len; i++) {
         GtkWidget *row = g_ptr_array_index(p->excluded_rows, i);
-        FsearchDatabaseExclude *old = g_object_get_data(G_OBJECT(row), "exclude");
         GtkEditable *entry = g_object_get_data(G_OBJECT(row), "pattern");
-        const char *pattern = gtk_editable_get_text(entry);
-        const char *original = fsearch_database_exclude_get_pattern(old);
-        g_autofree char *display = g_utf8_make_valid(original, -1);
-        if (g_str_equal(pattern, display)) pattern = original;
+        const char *pattern = exclude_pattern_from_row(G_OBJECT(row));
         FsearchDatabaseExcludeType type = adw_combo_row_get_selected(g_object_get_data(G_OBJECT(row), "type"));
         FsearchDatabaseExcludeMatchScope scope = adw_combo_row_get_selected(g_object_get_data(G_OBJECT(row), "scope"));
         FsearchDatabaseExcludeTarget target = adw_combo_row_get_selected(g_object_get_data(G_OBJECT(row), "target"));
@@ -85,7 +99,14 @@ static void apply_preferences(GtkButton *button, gpointer data) {
             }
         }
         g_autoptr(FsearchDatabaseExclude) exclude = fsearch_database_exclude_new(pattern, active, type, scope, target);
+        g_autoptr(GPtrArray) existing = fsearch_database_exclude_manager_get_excludes(excludes);
+        if (g_ptr_array_find_with_equal_func(existing, exclude, (GEqualFunc)fsearch_database_exclude_equal, NULL)) {
+            adw_preferences_dialog_add_toast(p->dialog, adw_toast_new(_("This exclusion already exists.")));
+            gtk_widget_grab_focus(GTK_WIDGET(entry));
+            return;
+        }
         fsearch_database_exclude_manager_add(excludes, exclude);
+        g_ptr_array_add(exclude_rules, g_steal_pointer(&exclude));
     }
     fsearch_database_exclude_manager_set_exclude_hidden(excludes, adw_switch_row_get_active(p->hidden));
     gboolean reindex = !fsearch_database_include_manager_equal(p->config->includes, includes)
@@ -94,19 +115,26 @@ static void apply_preferences(GtkButton *button, gpointer data) {
         g_set_object(&p->config->includes, includes);
         g_set_object(&p->config->excludes, excludes);
     }
-    gboolean saved = prefs_save(p);
-    if (reindex) p->callbacks->changed(FSEARCH_PREFERENCES_INDEX, p->data);
-    if (!saved) return;
+    if (reindex) {
+        p->callbacks->changed(FSEARCH_PREFERENCES_INDEX, p->data);
+    }
     for (guint i = 0; i < p->rows->len; i++) {
         AdwExpanderRow *row = g_ptr_array_index(p->rows, i);
+        FsearchDatabaseInclude *include = g_ptr_array_index(include_rules, i);
+        g_object_set_data_full(G_OBJECT(row), "include", fsearch_database_include_ref(include),
+                               (GDestroyNotify)fsearch_database_include_unref);
         GtkEditable *entry = g_object_get_data(G_OBJECT(row), "include-path");
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), gtk_editable_get_text(entry));
     }
     for (guint i = 0; i < p->excluded_rows->len; i++) {
         AdwExpanderRow *row = g_ptr_array_index(p->excluded_rows, i);
+        FsearchDatabaseExclude *exclude = g_ptr_array_index(exclude_rules, i);
+        g_object_set_data_full(G_OBJECT(row), "exclude", fsearch_database_exclude_ref(exclude),
+                               (GDestroyNotify)fsearch_database_exclude_unref);
         GtkEditable *entry = g_object_get_data(G_OBJECT(row), "pattern");
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), gtk_editable_get_text(entry));
     }
+    prefs_save(p);
 }
 static void prefs_free(gpointer data) {
     Prefs *p = data;
@@ -257,14 +285,24 @@ static void append_location(Prefs *p, const char *path, gboolean exclusion) {
             FSEARCH_DATABASE_EXCLUDE_TYPE_FIXED, FSEARCH_DATABASE_EXCLUDE_MATCH_SCOPE_FULL_PATH,
             FSEARCH_DATABASE_EXCLUDE_TARGET_FOLDERS);
         for (guint i = 0; i < p->excluded_rows->len; i++) {
-            if (fsearch_database_exclude_equal(rule, g_object_get_data(g_ptr_array_index(p->excluded_rows, i), "exclude"))) return;
+            GObject *row = g_ptr_array_index(p->excluded_rows, i);
+            if (g_str_equal(exclude_pattern_from_row(row), canonical)
+                && adw_switch_row_get_active(g_object_get_data(row, "active"))
+                && adw_combo_row_get_selected(g_object_get_data(row, "type")) == FSEARCH_DATABASE_EXCLUDE_TYPE_FIXED
+                && adw_combo_row_get_selected(g_object_get_data(row, "scope")) == FSEARCH_DATABASE_EXCLUDE_MATCH_SCOPE_FULL_PATH
+                && adw_combo_row_get_selected(g_object_get_data(row, "target")) == FSEARCH_DATABASE_EXCLUDE_TARGET_FOLDERS) {
+                return;
+            }
         }
         append_exclude(p, rule);
     }
     else {
         g_autoptr(FsearchDatabaseInclude) include = fsearch_database_include_new(canonical, TRUE, TRUE, FALSE, FALSE, 0);
         for (guint i = 0; i < p->rows->len; i++) {
-            if (fsearch_database_include_equal_path(include, g_object_get_data(g_ptr_array_index(p->rows, i), "include"))) return;
+            GObject *row = g_ptr_array_index(p->rows, i);
+            if (g_str_equal(include_path_from_row(row), canonical)) {
+                return;
+            }
         }
         append_include(p, include);
     }

@@ -3,6 +3,7 @@
 #include "fsearch_clipboard_content.h"
 #include "fsearch_database_search_view.h"
 #include "fsearch_database_entry.h"
+#include <glib/gi18n.h>
 #include <string.h>
 
 #define MIME_URI_LIST "text/uri-list"
@@ -44,111 +45,24 @@ fsearch_clipboard_content_free(FsearchClipboardContent *clipboard) {
     g_free(clipboard);
 }
 
-/* Use raw filesystem bytes for file URIs; convert only for display text. */
-static gboolean
-append_path(GString *uris, GString *copied, GString *text,
-            const char *path, GError **error) {
-    if (uris) {
-        g_autofree char *uri = g_filename_to_uri(path, NULL, error);
-        if (!uri) {
-            return FALSE;
-        }
-        g_string_append(uris, uri);
-        g_string_append(uris, "\r\n");
-        g_string_append_c(copied, '\n');
-        g_string_append(copied, uri);
-    }
-    else {
-        g_autofree char *display = g_filename_display_name(path);
-        if (text->len) {
-            g_string_append_c(text, '\n');
-        }
-        g_string_append(text, display);
-    }
-    return TRUE;
-}
-
-static void
-collect_worker(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
-    (void)source;
-    ClipboardRequest *request = task_data;
-    g_autoptr(GString) uris = request->files ? g_string_new(NULL) : NULL;
-    g_autoptr(GString) copied = request->files ? g_string_new("copy") : NULL;
-    g_autoptr(GString) text = request->files ? NULL : g_string_new(NULL);
-    g_autoptr(GError) error = NULL;
-    GtkBitsetIter iter;
-    guint position;
-    gboolean more = gtk_bitset_iter_init_first(&iter, request->selection, &position);
-    guint64 count = 0;
-
-    while (more) {
-        if (g_task_return_error_if_cancelled(task)) {
-            return;
-        }
-        /* Limit the lock hold, not the selection size. Encoding is done after
-         * unlocking so that the monitor and GTK row reads can make progress. */
-        g_autoptr(GPtrArray) paths = g_ptr_array_new_with_free_func(g_free);
-        {
-            g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(request->store);
-            if (request->generation != g_atomic_int_get(request->live_generation)) {
-                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_BUSY,
-                                        "The index changed while copying. Select the files again.");
-                return;
-            }
-            for (guint i = 0; i < 128 && more; i++) {
-                if (g_cancellable_is_cancelled(cancellable)) {
-                    g_task_return_error_if_cancelled(task);
-                    return;
-                }
-                g_autoptr(FsearchDatabaseEntryInfo) info =
-                    fsearch_database_index_store_get_entry_info(request->store, position,
-                        request->view_id, FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH_FULL);
-                GString *path = info ? fsearch_database_entry_info_get_path_full(info) : NULL;
-                if (!path) {
-                    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                                            "A selected item is no longer available.");
-                    return;
-                }
-                g_ptr_array_add(paths, g_strdup(path->str));
-                more = gtk_bitset_iter_next(&iter, &position);
-            }
-        }
-        for (guint i = 0; i < paths->len; i++) {
-            if (!append_path(uris, copied, text, g_ptr_array_index(paths, i), &error)) {
-                g_task_return_error(task, g_steal_pointer(&error));
-                return;
-            }
-            count++;
-        }
-    }
-    if (g_task_return_error_if_cancelled(task)) {
-        return;
-    }
-    FsearchClipboardContent *result = g_new0(FsearchClipboardContent, 1);
-    result->count = count;
-    if (uris) {
-        result->uris = g_string_free_to_bytes(g_steal_pointer(&uris));
-        result->copied = g_string_free_to_bytes(g_steal_pointer(&copied));
-    }
-    else {
-        result->text = g_string_free_to_bytes(g_steal_pointer(&text));
-    }
-    g_task_return_pointer(task, result, (GDestroyNotify)fsearch_clipboard_content_free);
-}
-
-static void
-snapshot_worker(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
-    (void)source;
-    (void)cancellable;
-    ClipboardRequest *request = task_data;
+/* Capture a consistent selection under the store lock. Keyboard copies only
+ * need full paths; the context menu also needs the displayed path and name. */
+static GBytes *
+collect_snapshot(ClipboardRequest *request,
+                 gboolean include_details,
+                 GCancellable *cancellable,
+                 GError **error) {
     g_autoptr(GString) snapshot = g_string_new(NULL);
-    g_autoptr(GString) path = g_string_new(NULL);
+    g_autoptr(GString) path = include_details ? g_string_new(NULL) : NULL;
+    if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
+        return NULL;
+    }
+
     {
         g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(request->store);
         if (request->generation != g_atomic_int_get(request->live_generation)) {
-            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_BUSY,
-                                    "The selection has changed.");
-            return;
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY, _("The selection has changed."));
+            return NULL;
         }
         FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(request->store,
                                                                                        request->view_id);
@@ -156,31 +70,130 @@ snapshot_worker(GTask *task, gpointer source, gpointer task_data, GCancellable *
         guint position;
         for (gboolean more = gtk_bitset_iter_init_first(&iter, request->selection, &position);
              more; more = gtk_bitset_iter_next(&iter, &position)) {
-            if (g_task_return_error_if_cancelled(task)) {
-                return;
+            if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
+                return NULL;
             }
             FsearchDatabaseEntry *entry = view ? fsearch_database_search_view_get_entry_for_idx(view, position) : NULL;
             if (!entry) {
-                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                                        "A selected item is no longer available.");
-                return;
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                                    _("A selected item is no longer available."));
+                return NULL;
             }
-            /* NUL-separated full path, parent path and display name. No entry
-             * pointer escapes the lock, and no display objects are created. */
             db_entry_append_full_path(entry, snapshot);
             g_string_append_c(snapshot, '\0');
-            g_string_truncate(path, 0);
-            db_entry_append_path(entry, path);
-            g_string_append_len(snapshot, path->str, path->len + 1);
-            const char *name = db_entry_get_name_raw_for_display(entry);
-            gsize name_len = db_entry_get_name_len(entry);
-            g_string_append_len(snapshot, name, name_len ? name_len : 1);
-            g_string_append_c(snapshot, '\0');
+            if (include_details) {
+                g_string_truncate(path, 0);
+                db_entry_append_path(entry, path);
+                g_string_append_len(snapshot, path->str, path->len + 1);
+                const char *name = db_entry_get_name_raw_for_display(entry);
+                gsize name_len = db_entry_get_name_len(entry);
+                g_string_append_len(snapshot, name, name_len ? name_len : 1);
+                g_string_append_c(snapshot, '\0');
+            }
         }
     }
-    if (!g_task_return_error_if_cancelled(task)) {
-        g_task_return_pointer(task, g_string_free_to_bytes(g_steal_pointer(&snapshot)),
-                              (GDestroyNotify)g_bytes_unref);
+    return g_string_free_to_bytes(g_steal_pointer(&snapshot));
+}
+
+/* Encode after releasing the store lock, so live updates cannot invalidate
+ * a copy that has already captured its selection. */
+static FsearchClipboardContent *
+serialize_snapshot(GBytes *snapshot,
+                   gboolean include_details,
+                   FsearchClipboardFormat format,
+                   GCancellable *cancellable,
+                   GError **error) {
+    gboolean files = format == FSEARCH_CLIPBOARD_FILES;
+    g_autoptr(GString) uris = files ? g_string_new(NULL) : NULL;
+    g_autoptr(GString) copied = files ? g_string_new("copy") : NULL;
+    g_autoptr(GString) text = files ? NULL : g_string_new(NULL);
+    gsize length;
+    const char *cursor = g_bytes_get_data(snapshot, &length);
+    guint64 count = 0;
+    guint fields_per_entry = include_details ? 3 : 1;
+    guint field = format == FSEARCH_CLIPBOARD_PATH ? 1 : format == FSEARCH_CLIPBOARD_NAME ? 2 : 0;
+    g_assert(field < fields_per_entry);
+
+    while (length) {
+        if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
+            return NULL;
+        }
+        const char *fields[3];
+        for (guint i = 0; i < fields_per_entry; i++) {
+            const char *end = memchr(cursor, '\0', length);
+            if (!end) {
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, _("Invalid clipboard selection."));
+                return NULL;
+            }
+            fields[i] = cursor;
+            length -= end - cursor + 1;
+            cursor = end + 1;
+        }
+        if (files) {
+            g_autofree char *uri = g_filename_to_uri(fields[0], NULL, error);
+            if (!uri) {
+                return NULL;
+            }
+            g_string_append(uris, uri);
+            g_string_append(uris, "\r\n");
+            g_string_append_c(copied, '\n');
+            g_string_append(copied, uri);
+        }
+        else {
+            g_autofree char *display = g_filename_display_name(fields[field]);
+            if (count) {
+                g_string_append_c(text, '\n');
+            }
+            g_string_append(text, display);
+        }
+        count++;
+    }
+    if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
+        return NULL;
+    }
+
+    FsearchClipboardContent *result = g_new0(FsearchClipboardContent, 1);
+    result->count = count;
+    if (files) {
+        result->uris = g_string_free_to_bytes(g_steal_pointer(&uris));
+        result->copied = g_string_free_to_bytes(g_steal_pointer(&copied));
+    }
+    else {
+        result->text = g_string_free_to_bytes(g_steal_pointer(&text));
+    }
+    return result;
+}
+
+static void
+collect_worker(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
+    (void)source;
+    ClipboardRequest *request = task_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) snapshot = collect_snapshot(request, FALSE, cancellable, &error);
+    if (!snapshot) {
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+    FsearchClipboardFormat format = request->files ? FSEARCH_CLIPBOARD_FILES : FSEARCH_CLIPBOARD_FULL_PATH;
+    FsearchClipboardContent *result = serialize_snapshot(snapshot, FALSE, format, cancellable, &error);
+    if (result) {
+        g_task_return_pointer(task, result, (GDestroyNotify)fsearch_clipboard_content_free);
+    }
+    else {
+        g_task_return_error(task, g_steal_pointer(&error));
+    }
+}
+
+static void
+snapshot_worker(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
+    (void)source;
+    g_autoptr(GError) error = NULL;
+    GBytes *snapshot = collect_snapshot(task_data, TRUE, cancellable, &error);
+    if (snapshot) {
+        g_task_return_pointer(task, snapshot, (GDestroyNotify)g_bytes_unref);
+    }
+    else {
+        g_task_return_error(task, g_steal_pointer(&error));
     }
 }
 
@@ -241,62 +254,16 @@ snapshot_request_free(gpointer data) {
 static void
 copy_snapshot_worker(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
     (void)source;
-    (void)cancellable;
     SnapshotRequest *request = task_data;
-    gboolean files = request->format == FSEARCH_CLIPBOARD_FILES;
-    g_autoptr(GString) uris = files ? g_string_new(NULL) : NULL;
-    g_autoptr(GString) copied = files ? g_string_new("copy") : NULL;
-    g_autoptr(GString) text = files ? NULL : g_string_new(NULL);
     g_autoptr(GError) error = NULL;
-    gsize length;
-    const char *cursor = g_bytes_get_data(request->snapshot, &length);
-    guint64 count = 0;
-    while (length) {
-        if (g_task_return_error_if_cancelled(task)) {
-            return;
-        }
-        const char *fields[3];
-        for (guint i = 0; i < G_N_ELEMENTS(fields); i++) {
-            const char *end = memchr(cursor, '\0', length);
-            if (!end) {
-                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                                        "Invalid clipboard selection.");
-                return;
-            }
-            fields[i] = cursor;
-            length -= end - cursor + 1;
-            cursor = end + 1;
-        }
-        guint field = request->format == FSEARCH_CLIPBOARD_PATH ? 1
-                     : request->format == FSEARCH_CLIPBOARD_NAME ? 2 : 0;
-        if (files) {
-            if (!append_path(uris, copied, NULL, fields[0], &error)) {
-                g_task_return_error(task, g_steal_pointer(&error));
-                return;
-            }
-        }
-        else {
-            g_autofree char *display = g_filename_display_name(fields[field]);
-            if (count) {
-                g_string_append_c(text, '\n');
-            }
-            g_string_append(text, display);
-        }
-        count++;
-    }
-    if (g_task_return_error_if_cancelled(task)) {
-        return;
-    }
-    FsearchClipboardContent *result = g_new0(FsearchClipboardContent, 1);
-    result->count = count;
-    if (files) {
-        result->uris = g_string_free_to_bytes(g_steal_pointer(&uris));
-        result->copied = g_string_free_to_bytes(g_steal_pointer(&copied));
+    FsearchClipboardContent *result = serialize_snapshot(request->snapshot, TRUE, request->format,
+                                                        cancellable, &error);
+    if (result) {
+        g_task_return_pointer(task, result, (GDestroyNotify)fsearch_clipboard_content_free);
     }
     else {
-        result->text = g_string_free_to_bytes(g_steal_pointer(&text));
+        g_task_return_error(task, g_steal_pointer(&error));
     }
-    g_task_return_pointer(task, result, (GDestroyNotify)fsearch_clipboard_content_free);
 }
 
 void

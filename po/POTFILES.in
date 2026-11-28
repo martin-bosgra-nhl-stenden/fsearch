@@ -5,6 +5,7 @@ src/fsearch_application.c
 src/fsearch_application_preferences.c
 src/fsearch_application_preferences.ui
 src/fsearch_application_window.ui
+src/fsearch_clipboard_content.c
 src/fsearch_database.c
 src/fsearch_database_file.c
 src/fsearch_database_index_store.c
