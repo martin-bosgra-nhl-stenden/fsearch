@@ -15,6 +15,11 @@ typedef struct {
     GtkBitset *selection;
 } Result;
 typedef struct {
+    gint generation;
+    gpointer progress;
+} FsearchDatabaseJobEvents;
+
+typedef struct {
     gboolean index, monitor, load_cache, save_only, sort_only;
     FsearchDatabaseIncludeManager *includes;
     FsearchDatabaseExcludeManager *excludes;
@@ -25,13 +30,12 @@ typedef struct {
     guint filter_index;
     FsearchDatabaseIndexProperty sort;
     FsearchSortDirection direction;
-    gint *generation;
+    FsearchDatabaseJobEvents *events;
     gint previous_generation;
     guint previous_count;
     GtkBitset *selection;
 } Job;
 void result_free(gpointer result);
 void job_free(gpointer job);
-gboolean safe_root(const char *path);
 void job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel);
 char *fsearch_database_job_cache_path(FsearchConfig *config);

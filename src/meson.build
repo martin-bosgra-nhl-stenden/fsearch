@@ -92,7 +92,7 @@ fsearch_resources = gnome.compile_resources('fsearch_resources',
     source_dir: ['.', '../data'],
     c_name: 'fsearch_application',
 )
-fsearch_sources = files('fsearch_application.c') + fsearch_model_sources + fsearch_resources
+fsearch_sources = files('fsearch_application.c', 'fsearch_application_preferences.c') + fsearch_model_sources + fsearch_resources
 fsearch_deps = [
     libfsearch_core_dep,
     dependency('gtk4', version: '>= 4.24'),

@@ -28,17 +28,13 @@ job_free(gpointer p) {
     g_clear_pointer(&j->selection, gtk_bitset_unref);
     g_free(j);
 }
-gboolean
-safe_root(const char *path) {
-    if (!g_path_is_absolute(path) || !g_file_test(path, G_FILE_TEST_IS_DIR)) return FALSE;
-    return TRUE;
-}
 static void store_event(FsearchDatabaseIndexStore *store, FsearchDatabaseIndexStoreEventKind kind,
                         gpointer data, gpointer user_data) {
     (void)store;
     /* Core invokes this from worker threads, often under its store mutex. */
-    if (kind == FSEARCH_DATABASE_INDEX_STORE_EVENT_CONTENT_CHANGED) g_atomic_int_inc((gint *)user_data);
-    else if (kind == FSEARCH_DATABASE_INDEX_STORE_EVENT_PROGRESS) g_free(data);
+    FsearchDatabaseJobEvents *events = user_data;
+    if (kind == FSEARCH_DATABASE_INDEX_STORE_EVENT_CONTENT_CHANGED) g_atomic_int_inc(&events->generation);
+    else if (kind == FSEARCH_DATABASE_INDEX_STORE_EVENT_PROGRESS) g_free(g_atomic_pointer_exchange(&events->progress, data));
     else if (kind == FSEARCH_DATABASE_INDEX_STORE_EVENT_VIEW_CHANGED && data) fsearch_database_search_info_unref(data);
 }
 static gboolean save_index(FsearchDatabaseIndexStore *store, const char *path) {
@@ -100,7 +96,7 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
     Result *r = g_new0(Result, 1);
     if (j->save_only) {
         /* Capture the generation before saving: a later change remains dirty. */
-        r->generation = g_atomic_int_get(j->generation);
+        r->generation = g_atomic_int_get(&j->events->generation);
         r->cache_failed = !save_index(j->store, j->cache);
     } else if (j->index) {
         /* Destroy the previous store here: its final unref joins monitor threads. */
@@ -108,10 +104,10 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
         FsearchDatabaseIncludeManager *includes = j->includes;
         FsearchDatabaseExcludeManager *excludes = j->excludes;
         if (j->load_cache) {
-            r->loaded = fsearch_database_file_load(j->cache, NULL, &r->store, includes, excludes, store_event, j->generation);
+            r->loaded = fsearch_database_file_load(j->cache, NULL, &r->store, includes, excludes, store_event, j->events);
         }
         if (!r->loaded) {
-            r->store = fsearch_database_index_store_new(includes, excludes, DATABASE_INDEX_PROPERTY_FLAG_DEFAULT, store_event, j->generation);
+            r->store = fsearch_database_index_store_new(includes, excludes, DATABASE_INDEX_PROPERTY_FLAG_DEFAULT, store_event, j->events);
             fsearch_database_index_store_start(r->store, cancel);
             if (!fsearch_database_index_store_is_running(r->store)) {
                 result_free(r);
@@ -120,7 +116,7 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
             }
             if (!g_cancellable_is_cancelled(cancel)) r->cache_failed = !save_index(r->store, j->cache);
         }
-        r->generation = g_atomic_int_get(j->generation);
+        r->generation = g_atomic_int_get(&j->events->generation);
         {
             g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(r->store);
             r->database_total = fsearch_database_index_store_get_num_files(r->store)
@@ -137,7 +133,7 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
         gboolean ok;
         {
             g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(j->store);
-            if (j->sort_only && j->previous_generation == g_atomic_int_get(j->generation) &&
+            if (j->sort_only && j->previous_generation == g_atomic_int_get(&j->events->generation) &&
                 fsearch_database_index_store_get_search_view(j->store, VIEW_ID)) {
                 r->selection = sort_view(j, cancel);
                 ok = r->selection != NULL;
@@ -157,7 +153,7 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
                 }
                 r->database_total = fsearch_database_index_store_get_num_files(j->store)
                     + fsearch_database_index_store_get_num_folders(j->store);
-                r->generation = g_atomic_int_get(j->generation);
+                r->generation = g_atomic_int_get(&j->events->generation);
             }
         }
         if (!ok) {

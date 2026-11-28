@@ -415,6 +415,9 @@ config_load_filters(GKeyFile *key_file) {
         CONFIG_LOAD_OBJECT_KEYS(key_file, "Filters", "filter", i, FILTER_KEYS, &filter_keys);
 
         if (!filter_keys.name || fsearch_string_is_empty(filter_keys.name)) {
+            g_free(filter_keys.name);
+            g_free(filter_keys.macro);
+            g_free(filter_keys.query);
             break;
         }
 
@@ -700,6 +703,11 @@ config_load_default(FsearchConfig *config) {
 static void
 config_save_filters(GKeyFile *key_file, FsearchFilterManager *filters) {
     if (!filters) {
+        return;
+    }
+
+    if (!fsearch_filter_manager_get_num_filters(filters)) {
+        g_key_file_set_string(key_file, "Filters", "filter_1_name", "");
         return;
     }
 

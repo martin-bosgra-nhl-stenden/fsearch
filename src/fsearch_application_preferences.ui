@@ -5,6 +5,135 @@
   <object class="AdwPreferencesDialog" id="preferences">
     <child>
       <object class="AdwPreferencesPage">
+        <property name="name">interface</property>
+        <property name="title" translatable="yes">Interface</property>
+        <property name="icon-name">preferences-desktop-appearance-symbolic</property>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Appearance</property>
+            <child>
+              <object class="AdwSwitchRow" id="enable_dark_theme">
+                <property name="title" translatable="yes">Enable dark theme</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Window</property>
+            <child>
+              <object class="AdwSwitchRow" id="restore_window_size">
+                <property name="title" translatable="yes">Remember window size</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="exit_on_escape">
+                <property name="title" translatable="yes">Exit on Escape</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Opening Files</property>
+            <child>
+              <object class="AdwSwitchRow" id="double_click_path">
+                <property name="title" translatable="yes">Open path with double click in path column</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="launch_desktop_files">
+                <property name="title" translatable="yes">Launch desktop files</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="show_dialog_failed_opening">
+                <property name="title" translatable="yes">Show warning dialogs</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwComboRow" id="action_after_file_open">
+                <property name="title" translatable="yes">After opening a file</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="action_after_file_open_keyboard">
+                <property name="title" translatable="yes">With keyboard shortcuts or menu entries</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="action_after_file_open_mouse">
+                <property name="title" translatable="yes">With mouse activation</property>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="AdwPreferencesPage">
+        <property name="name">search</property>
+        <property name="title" translatable="yes">Search</property>
+        <property name="icon-name">system-search-symbolic</property>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Search</property>
+            <child>
+              <object class="AdwSwitchRow" id="search_as_you_type">
+                <property name="title" translatable="yes">Search as you type</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="hide_results_on_empty_search">
+                <property name="title" translatable="yes">Hide results when search is empty</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="auto_search_in_path">
+                <property name="title" translatable="yes">Search in path when query contains path separators</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="auto_match_case">
+                <property name="title" translatable="yes">Match case when query contains at least one upper case character</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup" id="filters">
+            <property name="title" translatable="yes">Filters</property>
+            <child type="header-suffix">
+              <object class="GtkBox">
+                <property name="spacing">6</property>
+                <child>
+                  <object class="GtkButton" id="add_filter">
+                    <property name="icon-name">list-add-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Add Filter</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="reset_filters">
+                    <property name="icon-name">edit-undo-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Restore Default Filters</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="apply_filters">
+                    <property name="label" translatable="yes">Apply</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="AdwPreferencesPage">
         <property name="name">index</property>
         <property name="title" translatable="yes">Index</property>
         <property name="icon-name">folder-symbolic</property>
@@ -25,10 +154,22 @@
           <object class="AdwPreferencesGroup" id="locations">
             <property name="title" translatable="yes">Search Locations</property>
             <child type="header-suffix">
-              <object class="GtkButton" id="add_location">
-                <property name="icon-name">list-add-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Add folder…</property>
-                <property name="valign">center</property>
+              <object class="GtkBox">
+                <property name="spacing">6</property>
+                <child>
+                  <object class="GtkButton" id="add_location">
+                    <property name="icon-name">folder-new-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Add folder…</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="add_include_path">
+                    <property name="icon-name">list-add-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Add Path</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
               </object>
             </child>
           </object>
@@ -37,10 +178,29 @@
           <object class="AdwPreferencesGroup" id="exclusions">
             <property name="title" translatable="yes">Exclusions</property>
             <child type="header-suffix">
-              <object class="GtkButton" id="add_exclusion">
-                <property name="icon-name">list-add-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Exclude folder…</property>
-                <property name="valign">center</property>
+              <object class="GtkBox">
+                <property name="spacing">6</property>
+                <child>
+                  <object class="GtkButton" id="add_exclusion">
+                    <property name="icon-name">folder-new-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Exclude folder…</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="add_exclusion_rule">
+                    <property name="icon-name">list-add-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Add Exclude Rule</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkButton" id="reset_exclusions">
+                    <property name="icon-name">edit-undo-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Restore Default Exclude Rules</property>
+                    <property name="valign">center</property>
+                  </object>
+                </child>
               </object>
             </child>
           </object>
@@ -48,6 +208,11 @@
         <child>
           <object class="AdwPreferencesGroup">
             <property name="title" translatable="yes">Indexing</property>
+            <child>
+              <object class="AdwSwitchRow" id="show_indexing_status">
+                <property name="title" translatable="yes">Show database indexing status</property>
+              </object>
+            </child>
             <child>
               <object class="AdwSwitchRow" id="exclude_hidden">
                 <property name="title" translatable="yes">Exclude hidden files and folders</property>
@@ -65,6 +230,41 @@
         <child>
           <object class="AdwPreferencesGroup">
             <property name="title" translatable="yes">List Appearance</property>
+            <child>
+              <object class="AdwSwitchRow" id="show_listview_icons">
+                <property name="title" translatable="yes">Show icons in name column</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="enable_list_tooltips">
+                <property name="title" translatable="yes">Show tooltips</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="highlight_search_terms">
+                <property name="title" translatable="yes">Show highlighted search terms</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="show_base_2_units">
+                <property name="title" translatable="yes">Use binary units instead of decimal units</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="single_click_open">
+                <property name="title" translatable="yes">Single click to open</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="restore_column_config">
+                <property name="title" translatable="yes">Remember column configuration</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="restore_sort_order">
+                <property name="title" translatable="yes">Remember sort order</property>
+              </object>
+            </child>
             <child>
               <object class="AdwSwitchRow" id="compact">
                 <property name="title" translatable="yes">Compact rows</property>

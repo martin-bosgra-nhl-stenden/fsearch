@@ -294,7 +294,7 @@ on_result_item_ready(FsearchResultItem *item, gpointer data) {
 static void
 test_index_and_clipboard(void) {
     enum { COUNT = 1205 };
-    gint generation = 0;
+    FsearchDatabaseJobEvents events = {0};
     g_autoptr(GError) error = NULL;
     g_autofree char *tmp = g_dir_make_tmp("fsearch-test-XXXXXX", &error);
     g_assert_no_error(error);
@@ -325,19 +325,19 @@ test_index_and_clipboard(void) {
     Job *j = g_new0(Job, 1); j->index = TRUE;
     j->includes = fsearch_database_include_manager_copy(includes);
     j->excludes = fsearch_database_exclude_manager_copy(excludes);
-    j->cache = g_strdup(cache); j->generation = &generation;
+    j->cache = g_strdup(cache); j->events = &events;
     Result *idx = test_job(j);
     g_assert_nonnull(idx->store); g_assert_false(idx->cache_failed);
     g_assert_true(g_file_test(cache, G_FILE_TEST_IS_REGULAR));
     FsearchDatabaseIndexStore *store = fsearch_database_index_store_ref(idx->store);
     result_free(idx);
     j = g_new0(Job, 1); j->store = fsearch_database_index_store_ref(store);
-    j->term = g_strdup("needle-"); j->filter_index = 2; j->generation = &generation;
+    j->term = g_strdup("needle-"); j->filter_index = 2; j->events = &events;
     j->filters = fsearch_filter_manager_ref(filters);
     j->sort = DATABASE_INDEX_PROPERTY_SIZE; j->direction = FSEARCH_SORT_DIRECTION_DESCENDING;
     Result *search = test_job(j);
     g_assert_cmpuint(search->total, ==, COUNT); g_assert_cmpuint(search->files, ==, COUNT);
-    ResultsModel *model = results_model_new(VIEW_ID, &generation);
+    ResultsModel *model = results_model_new(VIEW_ID, &events.generation);
     results_model_reset(model, store, search->total, search->generation);
     result_free(search);
     g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, COUNT);
@@ -353,6 +353,12 @@ test_index_and_clipboard(void) {
     g_assert_cmpint(b->mtime, ==, 0);
     g_assert_cmpstr(b->modified, !=, "—");
     g_assert_cmpstr(a->extension, ==, "txt");
+    g_assert_nonnull(a->highlights);
+    g_assert_nonnull(g_hash_table_lookup(a->highlights, GUINT_TO_POINTER(DATABASE_INDEX_PROPERTY_NAME)));
+    gtk_selection_model_select_item(GTK_SELECTION_MODEL(model), 0, TRUE);
+    results_model_notify_items(model);
+    g_assert_true(gtk_selection_model_is_selected(GTK_SELECTION_MODEL(model), 0));
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(model));
     g_autoptr(GAsyncQueue) locked = g_async_queue_new();
     g_autoptr(GAsyncQueue) release = g_async_queue_new();
     ModelLockTest lock_test = {store, locked, release};
@@ -386,17 +392,17 @@ test_index_and_clipboard(void) {
     g_assert_cmpuint(results_model_get_requests(model), ==, requests);
     g_assert_true(gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(model)));
     g_assert_cmpuint(results_model_get_requests(model), ==, requests);
-    test_clipboard(store, &generation, all_results, COUNT, a->full);
+    test_clipboard(store, &events.generation, all_results, COUNT, a->full);
     g_autoptr(GtkBitset) menu_selection = gtk_bitset_new_empty();
     gtk_bitset_add(menu_selection, 0);
     gtk_bitset_add(menu_selection, COUNT - 1);
-    g_autoptr(GBytes) menu_snapshot = test_snapshot(store, &generation, menu_selection);
+    g_autoptr(GBytes) menu_snapshot = test_snapshot(store, &events.generation, menu_selection);
     g_assert_cmpuint(results_model_get_requests(model), ==, requests);
     j = g_new0(Job, 1);
     j->store = fsearch_database_index_store_ref(store);
-    j->term = g_strdup("needle-"); j->filter_index = 2; j->generation = &generation;
+    j->term = g_strdup("needle-"); j->filter_index = 2; j->events = &events;
     j->filters = fsearch_filter_manager_ref(filters);
-    j->sort_only = TRUE; j->previous_count = COUNT; j->previous_generation = generation;
+    j->sort_only = TRUE; j->previous_count = COUNT; j->previous_generation = events.generation;
     j->sort = DATABASE_INDEX_PROPERTY_SIZE; j->direction = FSEARCH_SORT_DIRECTION_ASCENDING;
     j->selection = gtk_bitset_new_empty();
     gtk_bitset_add(j->selection, 0); gtk_bitset_add(j->selection, COUNT - 2);
@@ -406,7 +412,7 @@ test_index_and_clipboard(void) {
     g_assert_true(gtk_bitset_contains(sorted->selection, COUNT - 1));
     g_assert_true(gtk_bitset_contains(sorted->selection, 1));
     result_free(sorted);
-    g_atomic_int_inc(&generation);
+    g_atomic_int_inc(&events.generation);
     /* The menu refers to the original entries even after the view is sorted. */
     g_autofree char *full_paths = g_strjoin("\n", a->full, b->full, NULL);
     g_autofree char *parent_a = g_path_get_dirname(a->full);
@@ -425,7 +431,7 @@ test_index_and_clipboard(void) {
     /* The core now contains the ascending view. Refresh the existing position
      * objects and check that their data changes without a new row identity. */
     g_assert_true(gtk_selection_model_select_all(GTK_SELECTION_MODEL(model)));
-    results_model_refresh(model, COUNT, generation);
+    results_model_refresh(model, COUNT, events.generation);
     g_autoptr(GObject) refreshed = g_list_model_get_item(G_LIST_MODEL(model), 0);
     g_assert_true(refreshed == first);
     const Row *new_row = fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(refreshed));
@@ -433,10 +439,10 @@ test_index_and_clipboard(void) {
     g_assert_cmpstr(new_row->name, ==, "needle-0000.txt");
     g_autoptr(GtkBitset) remaining = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(model));
     g_assert_true(gtk_bitset_is_empty(remaining));
-    results_model_refresh(model, COUNT - 1, generation);
+    results_model_refresh(model, COUNT - 1, events.generation);
     g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, COUNT - 1);
     g_assert_null(g_list_model_get_item(G_LIST_MODEL(model), COUNT - 1));
-    results_model_refresh(model, COUNT, generation);
+    results_model_refresh(model, COUNT, events.generation);
     g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, COUNT);
     g_autoptr(GObject) grown = g_list_model_get_item(G_LIST_MODEL(model), COUNT - 1);
     g_assert_nonnull(grown);
@@ -448,14 +454,15 @@ test_index_and_clipboard(void) {
     j = g_new0(Job, 1); j->index = TRUE;
     j->includes = fsearch_database_include_manager_copy(includes);
     j->excludes = fsearch_database_exclude_manager_copy(excludes);
-    j->cache = g_strdup(cache); j->load_cache = TRUE; j->generation = &generation;
+    j->cache = g_strdup(cache); j->load_cache = TRUE; j->events = &events;
     idx = test_job(j); g_assert_true(idx->loaded); g_assert_nonnull(idx->store);
     j = g_new0(Job, 1); j->store = fsearch_database_index_store_ref(idx->store);
-    j->term = g_strdup("needle-"); j->filter_index = 6; j->generation = &generation;
+    j->term = g_strdup("needle-"); j->filter_index = 6; j->events = &events;
     j->filters = fsearch_filter_manager_ref(filters);
     j->sort = DATABASE_INDEX_PROPERTY_NAME; j->direction = FSEARCH_SORT_DIRECTION_ASCENDING;
     search = test_job(j); g_assert_cmpuint(search->total, ==, COUNT); result_free(search);
     result_free(idx);
+    g_free(g_atomic_pointer_exchange(&events.progress, NULL));
     for (guint i = 0; i < COUNT; i++) {
         g_autofree char *name = g_strdup_printf("needle-%04u.txt", i);
         g_autofree char *path = g_build_filename(root, name, NULL); g_remove(path);
@@ -484,6 +491,13 @@ test_index_and_clipboard(void) {
     g_assert_true(fsearch_database_include_manager_equal(config->includes, loaded->includes));
     g_assert_true(fsearch_database_exclude_manager_equal(config->excludes, loaded->excludes));
     g_assert_false(loaded->auto_match_case);
+    config_free(loaded);
+    fsearch_filter_manager_unref(config->filters);
+    config->filters = fsearch_filter_manager_new();
+    g_assert_true(config_save_to_file(config, conf_path));
+    loaded = g_new0(FsearchConfig, 1);
+    g_assert_true(config_load_from_file(loaded, conf_path));
+    g_assert_cmpuint(fsearch_filter_manager_get_num_filters(loaded->filters), ==, 0);
     config_free(loaded);
     config_free(config);
     g_remove(conf_path);

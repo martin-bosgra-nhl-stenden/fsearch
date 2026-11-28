@@ -6,7 +6,7 @@ static void row_free(gpointer p) {
     Row *r = p;
     if (!r) return;
     g_free(r->full); g_free(r->name); g_free(r->path); g_free(r->type);
-    g_free(r->extension); g_free(r->size); g_free(r->modified); g_free(r->modified_detail); g_clear_object(&r->icon); g_free(r);
+    g_free(r->extension); g_free(r->size); g_free(r->modified); g_free(r->modified_detail); g_clear_object(&r->icon); g_clear_pointer(&r->highlights, g_hash_table_unref); g_free(r);
 }
 /* All model mutations happen on the GTK thread. The index store owns the entries;
  * model items own only copied display data. Never retain a core entry pointer. */
@@ -23,6 +23,27 @@ static Row *row_from_info(FsearchDatabaseEntryInfo *e) {
     gboolean folder = fsearch_database_entry_info_get_entry_type(e) == DATABASE_ENTRY_TYPE_FOLDER;
     GString *ext = fsearch_database_entry_info_get_extension(e);
     row->extension = !folder && ext ? g_filename_display_name(ext->str) : g_strdup("");
+    GHashTable *highlights = fsearch_database_entry_info_get_highlights(e);
+    if (highlights) {
+        row->highlights = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+                                               (GDestroyNotify)pango_attr_list_unref);
+        const struct { FsearchDatabaseIndexProperty property; const GString *raw; const char *display; } fields[] = {
+            {DATABASE_INDEX_PROPERTY_NAME, name, row->name},
+            {DATABASE_INDEX_PROPERTY_PATH, path, row->path},
+            {DATABASE_INDEX_PROPERTY_EXTENSION, ext, row->extension},
+        };
+        for (guint i = 0; i < G_N_ELEMENTS(fields); i++) {
+            if (fields[i].raw && g_str_equal(fields[i].raw->str, fields[i].display)) {
+                gpointer key = GUINT_TO_POINTER(fields[i].property);
+                PangoAttrList *attrs = g_hash_table_lookup(highlights, key);
+                if (attrs) g_hash_table_insert(row->highlights, key, pango_attr_list_ref(attrs));
+            }
+        }
+        gpointer key = GUINT_TO_POINTER(DATABASE_INDEX_PROPERTY_SIZE);
+        PangoAttrList *attrs = g_hash_table_lookup(highlights, key);
+        if (attrs) g_hash_table_insert(row->highlights, key, pango_attr_list_ref(attrs));
+    }
+
     gboolean uncertain = FALSE;
     g_autofree char *mime = folder ? g_strdup("inode/directory") : g_content_type_guess(row->full, NULL, 0, &uncertain);
     row->type = folder ? g_strdup("Folder") : (mime ? g_content_type_get_description(mime) : g_strdup("File"));
@@ -117,7 +138,8 @@ load_item(ResultsModel *m, FsearchResultItem *item, guint pos) {
         info = fsearch_database_index_store_get_entry_info(m->store, pos, m->view_id,
             FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH_FULL | FSEARCH_DATABASE_ENTRY_INFO_FLAG_NAME |
             FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH | FSEARCH_DATABASE_ENTRY_INFO_FLAG_SIZE |
-            FSEARCH_DATABASE_ENTRY_INFO_FLAG_MODIFICATION_TIME | FSEARCH_DATABASE_ENTRY_INFO_FLAG_EXTENSION);
+            FSEARCH_DATABASE_ENTRY_INFO_FLAG_MODIFICATION_TIME | FSEARCH_DATABASE_ENTRY_INFO_FLAG_EXTENSION |
+            FSEARCH_DATABASE_ENTRY_INFO_FLAG_HIGHLIGHTS);
     }
     fsearch_database_index_store_unlock(m->store);
     g_assert_null(item->row);
@@ -332,6 +354,21 @@ results_model_refresh(ResultsModel *m, guint count, gint generation) {
         if (first <= last) {
             gtk_selection_model_selection_changed(GTK_SELECTION_MODEL(m), first, last - first + 1);
         }
+    }
+    for (guint i = 0; i < items->len; i++) {
+        g_signal_emit(g_ptr_array_index(items, i), item_ready_signal, 0);
+    }
+}
+
+void
+results_model_notify_items(ResultsModel *m) {
+    g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_object_unref);
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, m->items);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        GObject *item = g_weak_ref_get(value);
+        if (item) g_ptr_array_add(items, item);
     }
     for (guint i = 0; i < items->len; i++) {
         g_signal_emit(g_ptr_array_index(items, i), item_ready_signal, 0);

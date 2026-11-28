@@ -8,16 +8,16 @@
 #include "fsearch_database_index_store.h"
 #include "fsearch_filter_manager.h"
 #include "fsearch_config.h"
+#include "fsearch_file_utils.h"
 #include "fsearch_clipboard_content.h"
 #include "fsearch_result_model.h"
 #include "fsearch_database_job.h"
+#include "fsearch_application_preferences.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilterManager, fsearch_filter_manager_unref)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilter, fsearch_filter_unref)
 
 #define N_COLUMNS 6u
-#define VIEW_COMPACT N_COLUMNS
-#define VIEW_SEPARATORS (N_COLUMNS + 1u)
 
 typedef struct {
     GtkApplication *app;
@@ -29,7 +29,8 @@ typedef struct {
     ResultsModel *rows;
     GtkLabel *status, *selected_folders, *selected_files, *database_status;
     GtkWidget *selection_status, *search_icon, *database_icon, *database_spinner;
-    GtkWidget *refresh, *spinner, *stack;
+    GtkLabel *scan_status;
+    GtkWidget *refresh, *spinner, *stack, *search_button, *statusbar;
     AdwStatusPage *empty;
     GtkPopover *context;
     GSimpleActionGroup *context_actions;
@@ -47,7 +48,7 @@ typedef struct {
     char *cache, *displayed_term;
     gboolean monitor, startup_refresh, visible[N_COLUMNS];
     gboolean match_case, match_path, regex, row_separators, compact;
-    gboolean busy, indexing, saving, pending_index, pending_search, closing, load_cache, results_valid;
+    gboolean busy, indexing, saving, pending_index, pending_search, pending_sort, closing, load_cache, results_valid;
     guint total, files, folders, database_total, poll_id, sort_column, widths[N_COLUMNS], column_order[N_COLUMNS];
     FsearchQueryFlags displayed_flags;
     guint displayed_filter;
@@ -56,11 +57,13 @@ typedef struct {
     int window_width, window_height;
     gboolean maximized;
     gboolean descending;
-    gint generation, saved_generation, displayed_generation;
+    FsearchDatabaseJobEvents events;
+    gint saved_generation, displayed_generation;
+    guint activation_source, activation_position, activation_column;
 } AppState;
 
 static const guint default_widths[N_COLUMNS] = {220, 340, 140, 110, 200, 105};
-static const char *column_titles[N_COLUMNS] = {"Name", "Path", "Type", "Size", "Date Modified", "Extension"};
+static const char *column_titles[N_COLUMNS] = {N_("Name"), N_("Path"), N_("Type"), N_("Size"), N_("Date Modified"), N_("Extension")};
 static const guint default_order[N_COLUMNS] = {0, 1, 5, 2, 3, 4};
 static const char *sort_keys[N_COLUMNS] = {
     DATABASE_INDEX_PROPERTY_NAME_STRING, DATABASE_INDEX_PROPERTY_PATH_STRING,
@@ -84,7 +87,8 @@ static void update_index_scope(AppState *s) {
         }
         g_ptr_array_add(roots, g_strdup(fsearch_database_include_get_path(include)));
         s->monitor |= fsearch_database_include_get_monitored(include);
-        s->startup_refresh |= fsearch_database_include_get_scan_after_launch(include);
+        s->startup_refresh |= fsearch_database_include_get_monitored(include)
+            || fsearch_database_include_get_scan_after_launch(include);
     }
     g_ptr_array_add(roots, NULL);
     s->roots = (GStrv)g_ptr_array_free(g_steal_pointer(&roots), FALSE);
@@ -115,11 +119,16 @@ static gboolean load_settings(AppState *s, GError **error) {
     s->window_height = c->restore_window_size ? MAX(c->window_height, 320) : 600;
     s->maximized = c->restore_window_size && c->window_maximized;
     s->visible[0] = TRUE;
-    s->visible[1] = c->show_path_column;
-    s->visible[2] = c->show_type_column;
-    s->visible[3] = c->show_size_column;
-    s->visible[4] = c->show_modified_column;
-    s->visible[5] = c->show_extension_column;
+    s->visible[1] = !c->restore_column_config || c->show_path_column;
+    s->visible[2] = c->restore_column_config && c->show_type_column;
+    s->visible[3] = !c->restore_column_config || c->show_size_column;
+    s->visible[4] = !c->restore_column_config || c->show_modified_column;
+    s->visible[5] = !c->restore_column_config || c->show_extension_column;
+    c->show_path_column = s->visible[1];
+    c->show_type_column = s->visible[2];
+    c->show_size_column = s->visible[3];
+    c->show_modified_column = s->visible[4];
+    c->show_extension_column = s->visible[5];
     const guint widths[] = {c->name_column_width, c->path_column_width, c->type_column_width,
                             c->size_column_width, c->modified_column_width, c->extension_column_width};
     const guint positions[] = {c->name_column_pos, c->path_column_pos, c->type_column_pos,
@@ -155,9 +164,11 @@ static gboolean save_settings(AppState *s, GError **error) {
     c->show_size_column = s->visible[3];
     c->show_modified_column = s->visible[4];
     c->show_extension_column = s->visible[5];
-    g_free(c->sort_by);
-    c->sort_by = g_strdup(sort_keys[s->sort_column]);
-    c->sort_ascending = !s->descending;
+    if (c->restore_sort_order) {
+        g_free(c->sort_by);
+        c->sort_by = g_strdup(sort_keys[s->sort_column]);
+        c->sort_ascending = !s->descending;
+    }
     if (s->window && c->restore_window_size) {
         int width, height;
         gtk_window_get_default_size(s->window, &width, &height);
@@ -205,9 +216,11 @@ static void update_buttons(AppState *s) {
     gtk_widget_set_visible(s->database_spinner, s->indexing);
     gtk_widget_set_visible(s->database_icon, !s->indexing);
     gtk_spinner_set_spinning(GTK_SPINNER(s->database_spinner), s->indexing);
+    if (!s->indexing) gtk_label_set_text(s->scan_status, "");
+    gtk_widget_set_visible(GTK_WIDGET(s->scan_status), s->indexing && s->config->show_indexing_status);
     if (!s->indexing) {
         char text[100];
-        g_snprintf(text, sizeof(text), s->database_total == 1 ? _("%'u Item") : _("%'u Items"), s->database_total);
+        g_snprintf(text, sizeof(text), ngettext("%'u Item", "%'u Items", s->database_total), s->database_total);
         gtk_label_set_text(s->database_status, text);
     }
     update_actions(s);
@@ -218,9 +231,9 @@ update_status(AppState *s) {
         return;
     }
     char text[100];
-    g_snprintf(text, sizeof(text), s->total == 1 ? _("%'u Item") : _("%'u Items"), s->total);
+    g_snprintf(text, sizeof(text), ngettext("%'u Item", "%'u Items", s->total), s->total);
     gtk_label_set_text(s->status, text);
-    g_snprintf(text, sizeof(text), s->database_total == 1 ? _("%'u Item") : _("%'u Items"), s->database_total);
+    g_snprintf(text, sizeof(text), ngettext("%'u Item", "%'u Items", s->database_total), s->database_total);
     gtk_label_set_text(s->database_status, text);
 
     g_autoptr(GtkBitset) selected = gtk_selection_model_get_selection(s->selection);
@@ -289,10 +302,10 @@ static void clear_results(AppState *s) {
 }
 static void start_job(AppState *s, Job *j);
 static void finish_close(AppState *s) {
-    if (!s->saving && s->store && s->monitor && s->saved_generation != g_atomic_int_get(&s->generation)) {
+    if (!s->saving && s->store && s->monitor && s->saved_generation != g_atomic_int_get(&s->events.generation)) {
         Job *j = g_new0(Job, 1);
         j->save_only = TRUE; j->store = fsearch_database_index_store_ref(s->store);
-        j->cache = g_strdup(s->cache); j->generation = &s->generation;
+        j->cache = g_strdup(s->cache); j->events = &s->events;
         s->saving = TRUE; start_job(s, j); return;
     }
     g_application_quit(G_APPLICATION(s->app));
@@ -327,7 +340,7 @@ static void job_done(GObject *source, GAsyncResult *async, gpointer data) {
         s->displayed_filter = completed->filter_index;
         s->displayed_sort = completed->sort;
         s->displayed_direction = completed->direction;
-        if (r->generation == g_atomic_int_get(&s->generation)) {
+        if (r->generation == g_atomic_int_get(&s->events.generation)) {
             publish_results(s, r->total, r->files, r->folders, r->generation, r->selection, TRUE);
         }
         else {
@@ -344,7 +357,7 @@ static void job_done(GObject *source, GAsyncResult *async, gpointer data) {
         adw_status_page_set_title(s->empty, was_index ? "Index Unavailable" : "Search Failed");
         adw_status_page_set_description(s->empty, error->message);
         gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
-        s->displayed_generation = g_atomic_int_get(&s->generation);
+        s->displayed_generation = g_atomic_int_get(&s->events.generation);
     }
     if (r) result_free(r);
     update_buttons(s); start_pending(s);
@@ -352,6 +365,10 @@ static void job_done(GObject *source, GAsyncResult *async, gpointer data) {
 }
 static void start_job(AppState *s, Job *j) {
     s->busy = TRUE; s->indexing = j->index;
+    if (j->index) {
+        g_free(g_atomic_pointer_exchange(&s->events.progress, NULL));
+        gtk_label_set_text(s->scan_status, "");
+    }
     s->cancel = g_cancellable_new();
     g_application_hold(G_APPLICATION(s->app));
     GTask *task = g_task_new(NULL, s->cancel, job_done, s);
@@ -381,11 +398,12 @@ static void start_pending(AppState *s) {
         update_status(s);
         return;
     }
-    if (!s->pending_index && s->config->hide_results_on_empty_search
-        && !*gtk_editable_get_text(GTK_EDITABLE(s->entry))) {
+    const char *term = s->pending_sort && !s->config->search_as_you_type && s->displayed_term
+        ? s->displayed_term : gtk_editable_get_text(GTK_EDITABLE(s->entry));
+    if (!s->pending_index && s->config->hide_results_on_empty_search && !*term) {
         s->pending_search = FALSE;
         clear_results(s);
-        s->displayed_generation = g_atomic_int_get(&s->generation);
+        s->displayed_generation = g_atomic_int_get(&s->events.generation);
         adw_status_page_set_icon_name(s->empty, "system-search-symbolic");
         adw_status_page_set_title(s->empty, "Search Files and Folders");
         adw_status_page_set_description(s->empty, NULL);
@@ -395,7 +413,7 @@ static void start_pending(AppState *s) {
         return;
     }
     Job *j = g_new0(Job, 1);
-    j->index = s->pending_index; j->generation = &s->generation;
+    j->index = s->pending_index; j->events = &s->events;
     s->busy = TRUE; /* Suppress selection/status updates while resetting the model. */
     if (j->index) {
         clear_results(s);
@@ -416,7 +434,8 @@ static void start_pending(AppState *s) {
     } else {
         s->pending_search = FALSE;
         j->store = fsearch_database_index_store_ref(s->store);
-        j->term = g_strdup(gtk_editable_get_text(GTK_EDITABLE(s->entry)));
+        j->term = g_strdup(term);
+        s->pending_sort = FALSE;
         j->flags = 0;
         if (s->config->auto_search_in_path) j->flags |= QUERY_FLAG_AUTO_SEARCH_IN_PATH;
         if (s->config->auto_match_case) j->flags |= QUERY_FLAG_AUTO_MATCH_CASE;
@@ -430,7 +449,7 @@ static void start_pending(AppState *s) {
         j->sort = order[s->sort_column];
         j->direction = s->descending ? FSEARCH_SORT_DIRECTION_DESCENDING : FSEARCH_SORT_DIRECTION_ASCENDING;
         gboolean same_query = s->results_valid && s->displayed_term &&
-            s->displayed_generation == g_atomic_int_get(&s->generation) &&
+            s->displayed_generation == g_atomic_int_get(&s->events.generation) &&
             g_str_equal(j->term, s->displayed_term) && j->flags == s->displayed_flags &&
             j->filter_index == s->displayed_filter;
         if (same_query && j->sort == s->displayed_sort && j->direction == s->displayed_direction) {
@@ -453,15 +472,16 @@ static void start_pending(AppState *s) {
     start_job(s, j);
 }
 static void request_search(AppState *s, gboolean reset) {
-    (void)reset;
     if (s->closing) return;
+    if (reset) s->pending_sort = FALSE;
+    else if (!s->pending_search) s->pending_sort = TRUE;
     s->pending_search = TRUE;
     if (s->busy && !s->indexing) g_cancellable_cancel(s->cancel);
     start_pending(s);
 }
 static void request_index(AppState *s) {
     if (s->closing) return;
-    s->load_cache = FALSE; s->pending_index = TRUE;
+    s->load_cache = FALSE; s->pending_index = TRUE; s->pending_sort = FALSE;
     if (s->busy) g_cancellable_cancel(s->cancel);
     start_pending(s);
 }
@@ -471,19 +491,19 @@ static void request_index(AppState *s) {
 static gboolean
 refresh_results(AppState *s) {
     if (s->busy || s->closing || s->pending_index || s->pending_search || s->clipboard_cancel || s->context_open
-        || s->context_snapshot || !s->store || s->displayed_generation == g_atomic_int_get(&s->generation)) {
+        || s->context_snapshot || !s->store || s->displayed_generation == g_atomic_int_get(&s->events.generation)) {
         return FALSE;
     }
     if (!fsearch_database_index_store_trylock(s->store)) {
         return FALSE;
     }
-    gint generation = g_atomic_int_get(&s->generation);
+    gint generation = g_atomic_int_get(&s->events.generation);
     g_autoptr(FsearchDatabaseSearchInfo) info = s->results_valid
         ? fsearch_database_index_store_get_search_info(s->store, VIEW_ID) : NULL;
     s->database_total = fsearch_database_index_store_get_num_files(s->store)
         + fsearch_database_index_store_get_num_folders(s->store);
     fsearch_database_index_store_unlock(s->store);
-    if (generation != g_atomic_int_get(&s->generation)) {
+    if (generation != g_atomic_int_get(&s->events.generation)) {
         return FALSE;
     }
 
@@ -508,6 +528,11 @@ refresh_results(AppState *s) {
 
 static gboolean monitor_tick(gpointer data) {
     AppState *s = data;
+    g_autofree char *progress = g_atomic_pointer_exchange(&s->events.progress, NULL);
+    if (progress && s->indexing && s->config->show_indexing_status) {
+        g_autofree char *text = g_filename_display_name(progress);
+        gtk_label_set_text(s->scan_status, text);
+    }
     refresh_results(s);
     return G_SOURCE_CONTINUE;
 }
@@ -524,6 +549,7 @@ static gboolean close_requested(GtkWindow *window, gpointer data) {
     AppState *s = data;
     if (s->closing) return TRUE;
     if (s->poll_id) { g_source_remove(s->poll_id); s->poll_id = 0; }
+    g_clear_handle_id(&s->activation_source, g_source_remove);
     g_autoptr(GError) error = NULL;
     if (!save_settings(s, &error)) g_printerr("Settings: %s\n", error->message);
     s->closing = TRUE;
@@ -534,7 +560,7 @@ static gboolean close_requested(GtkWindow *window, gpointer data) {
     if (s->context) { gtk_widget_unparent(GTK_WIDGET(s->context)); s->context = NULL; }
     if (s->busy) { g_cancellable_cancel(s->cancel); gtk_widget_set_visible(GTK_WIDGET(window), FALSE); return TRUE; }
     if (s->clipboard_cancel) { gtk_widget_set_visible(GTK_WIDGET(window), FALSE); return TRUE; }
-    if (s->monitor && s->store && s->saved_generation != g_atomic_int_get(&s->generation)) {
+    if (s->monitor && s->store && s->saved_generation != g_atomic_int_get(&s->events.generation)) {
         gtk_widget_set_visible(GTK_WIDGET(window), FALSE); finish_close(s); return TRUE;
     }
     return FALSE;
@@ -542,6 +568,30 @@ static gboolean close_requested(GtkWindow *window, gpointer data) {
 
 
 static void context_pressed(GtkGestureClick *gesture, gint n, gdouble x, gdouble y, gpointer data);
+
+static gboolean
+clear_activation(gpointer data) {
+    AppState *s = data;
+    s->activation_source = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+cell_event(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer data) {
+    (void)controller;
+    GdkEventType type = gdk_event_get_event_type(event);
+    if ((type != GDK_BUTTON_PRESS && type != GDK_BUTTON_RELEASE)
+        || gdk_button_event_get_button(event) != GDK_BUTTON_PRIMARY) {
+        return GDK_EVENT_PROPAGATE;
+    }
+    GtkListItem *item = data;
+    AppState *s = g_object_get_data(G_OBJECT(item), "state");
+    g_clear_handle_id(&s->activation_source, g_source_remove);
+    s->activation_position = gtk_list_item_get_position(item);
+    s->activation_column = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(item), "column"));
+    s->activation_source = g_idle_add_full(G_PRIORITY_HIGH_IDLE, clear_activation, s, NULL);
+    return GDK_EVENT_PROPAGATE;
+}
 static void setup_cell(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data) {
     (void)factory;
     guint col = GPOINTER_TO_UINT(data);
@@ -566,6 +616,10 @@ static void setup_cell(GtkSignalListItemFactory *factory, GtkListItem *item, gpo
     gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
     g_signal_connect(click, "pressed", G_CALLBACK(context_pressed), item);
     gtk_widget_add_controller(box, GTK_EVENT_CONTROLLER(click));
+    GtkEventController *events = gtk_event_controller_legacy_new();
+    gtk_event_controller_set_propagation_phase(events, GTK_PHASE_CAPTURE);
+    g_signal_connect(events, "event", G_CALLBACK(cell_event), item);
+    gtk_widget_add_controller(box, events);
 }
 static void
 render_cell(FsearchResultItem *result, GtkListItem *item) {
@@ -573,15 +627,30 @@ render_cell(FsearchResultItem *result, GtkListItem *item) {
     const Row *r = fsearch_result_item_get_row(result);
     GtkWidget *box = gtk_list_item_get_child(item);
     GtkWidget *label = gtk_widget_get_last_child(box);
+    gtk_label_set_attributes(GTK_LABEL(label), NULL);
     if (!r) {
         gtk_label_set_text(GTK_LABEL(label), ""); gtk_widget_set_tooltip_text(label, NULL);
         if (col == 0) gtk_image_clear(GTK_IMAGE(gtk_widget_get_first_child(box)));
         return;
     }
     const char *fields[] = {r->name, r->path, r->type, r->size, r->modified, r->extension};
-    gtk_label_set_text(GTK_LABEL(label), fields[col]);
     AppState *s = g_object_get_data(G_OBJECT(item), "state");
-    gtk_widget_set_tooltip_text(label, s && s->config->enable_list_tooltips ? (col == 4 ? r->modified_detail : fields[col]) : NULL);
+    g_autofree char *size = NULL;
+    if (col == 3 && r->bytes >= 0 && s && s->config->show_base_2_units) {
+        size = fsearch_file_utils_get_size_formatted(r->bytes, true);
+    }
+    const char *text = size ? size : fields[col];
+    gtk_label_set_text(GTK_LABEL(label), text);
+    if (s && s->config->highlight_search_terms && r->highlights) {
+        static const FsearchDatabaseIndexProperty properties[N_COLUMNS] = {
+            DATABASE_INDEX_PROPERTY_NAME, DATABASE_INDEX_PROPERTY_PATH,
+            DATABASE_INDEX_PROPERTY_FILETYPE, DATABASE_INDEX_PROPERTY_SIZE,
+            DATABASE_INDEX_PROPERTY_MODIFICATION_TIME, DATABASE_INDEX_PROPERTY_EXTENSION,
+        };
+        gtk_label_set_attributes(GTK_LABEL(label),
+            g_hash_table_lookup(r->highlights, GUINT_TO_POINTER(properties[col])));
+    }
+    gtk_widget_set_tooltip_text(label, s && s->config->enable_list_tooltips ? (col == 4 ? r->modified_detail : text) : NULL);
     if (col == 0) {
         GtkWidget *image = gtk_widget_get_first_child(box);
         gtk_widget_set_visible(image, !s || s->config->show_listview_icons);
@@ -638,8 +707,9 @@ static void add_column(AppState *s, guint col, const char *title, int width, gbo
 }
 static gboolean results_current(AppState *s) {
     return s->results_valid && !s->busy && !s->closing && !s->pending_search && !s->pending_index &&
-        s->store && s->displayed_generation == g_atomic_int_get(&s->generation)
-        && g_strcmp0(s->displayed_term, gtk_editable_get_text(GTK_EDITABLE(s->entry))) == 0;
+        s->store && s->displayed_generation == g_atomic_int_get(&s->events.generation)
+        && (!s->config->search_as_you_type ||
+            g_strcmp0(s->displayed_term, gtk_editable_get_text(GTK_EDITABLE(s->entry))) == 0);
 }
 static void sort_changed(GtkSorter *sorter, GtkSorterChange change, gpointer data) {
     (void)change;
@@ -649,30 +719,69 @@ static void sort_changed(GtkSorter *sorter, GtkSorterChange change, gpointer dat
     for (guint i = 0; i < N_COLUMNS; i++) if (s->columns[i] == column) {
         gboolean descending = gtk_column_view_sorter_get_primary_sort_order(column_sorter) == GTK_SORT_DESCENDING;
         if (s->sort_column != i || s->descending != descending) {
-            s->sort_column = i; s->descending = descending; request_search(s, TRUE);
+            s->sort_column = i; s->descending = descending; request_search(s, FALSE);
         }
         return;
     }
 }
-typedef struct { AdwToastOverlay *overlay; gboolean reveal; } LaunchRequest;
-static void launch_done(GObject *source, GAsyncResult *result, gpointer data) {
+typedef struct {
+    GWeakRef window;
+    bool show_error;
+    FsearchConfigActionAfterOpen after_open;
+} LaunchRequest;
+
+static void
+launch_complete(gboolean ok, const char *message, gpointer data) {
     LaunchRequest *request = data;
+    g_autoptr(GtkWindow) window = g_weak_ref_get(&request->window);
+    if (window && gtk_window_get_application(window)) {
+        if (ok) {
+            if (request->after_open == ACTION_AFTER_OPEN_MINIMIZE) gtk_window_minimize(window);
+            else if (request->after_open == ACTION_AFTER_OPEN_CLOSE) gtk_window_close(window);
+        }
+        else if (message && request->show_error) {
+            AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Something went wrong."), message));
+            adw_alert_dialog_add_response(dialog, "close", _("Close"));
+            adw_alert_dialog_set_close_response(dialog, "close");
+            adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
+        }
+    }
+    g_weak_ref_clear(&request->window);
+    g_free(request);
+}
+
+static void
+reveal_done(GObject *source, GAsyncResult *result, gpointer data) {
     g_autoptr(GError) error = NULL;
-    gboolean ok = request->reveal ? gtk_file_launcher_open_containing_folder_finish(GTK_FILE_LAUNCHER(source), result, &error)
-                                  : gtk_file_launcher_launch_finish(GTK_FILE_LAUNCHER(source), result, &error);
-    if (!ok && error && gtk_widget_get_root(GTK_WIDGET(request->overlay)))
-        adw_toast_overlay_add_toast(request->overlay, adw_toast_new(error->message));
-    g_object_unref(request->overlay); g_free(request);
+    gboolean ok = gtk_file_launcher_open_containing_folder_finish(GTK_FILE_LAUNCHER(source), result, &error);
+    launch_complete(ok, error ? error->message : NULL, data);
 }
-static void launch_file(AppState *s, const char *path, gboolean reveal) {
-    g_autoptr(GFile) f = g_file_new_for_path(path);
-    g_autoptr(GtkFileLauncher) launcher = gtk_file_launcher_new(f);
+
+static void
+launch_file(AppState *s, const char *path, gboolean reveal, gboolean mouse) {
     LaunchRequest *request = g_new0(LaunchRequest, 1);
-    request->overlay = g_object_ref(s->toasts); request->reveal = reveal;
-    if (reveal) gtk_file_launcher_open_containing_folder(launcher, s->window, NULL, launch_done, request);
-    else gtk_file_launcher_launch(launcher, s->window, NULL, launch_done, request);
+    g_weak_ref_init(&request->window, s->window);
+    request->show_error = s->config->show_dialog_failed_opening;
+    if (mouse ? s->config->action_after_file_open_mouse : s->config->action_after_file_open_keyboard) {
+        request->after_open = s->config->action_after_file_open;
+    }
+    GList paths = {.data = (gpointer)path};
+    if (reveal && s->config->folder_open_cmd && *s->config->folder_open_cmd) {
+        g_autoptr(GString) errors = g_string_new(NULL);
+        gboolean ok = fsearch_file_utils_open_path_list_with_command(&paths, s->config->folder_open_cmd, errors);
+        launch_complete(ok && errors->len == 0, errors->len ? errors->str : NULL, request);
+    }
+    else if (reveal) {
+        g_autoptr(GFile) file = g_file_new_for_path(path);
+        g_autoptr(GtkFileLauncher) launcher = gtk_file_launcher_new(file);
+        gtk_file_launcher_open_containing_folder(launcher, s->window, NULL, reveal_done, request);
+    }
+    else {
+        g_autoptr(GdkAppLaunchContext) context = gdk_display_get_app_launch_context(gtk_widget_get_display(GTK_WIDGET(s->window)));
+        fsearch_file_utils_open_path_list(&paths, s->config->launch_desktop_files,
+                                        G_APP_LAUNCH_CONTEXT(context), launch_complete, request);
+    }
 }
-static void launch_path(AppState *s, const char *path) { launch_file(s, path, FALSE); }
 static GObject *one_selected(AppState *s) {
     if (!results_current(s)) return NULL;
     g_autoptr(GtkBitset) selected = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(s->selection));
@@ -684,10 +793,10 @@ static void update_actions(AppState *s) {
     g_autoptr(GtkBitset) bits = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(s->selection));
     guint64 count = gtk_bitset_get_size(bits);
     gboolean ready = results_current(s);
-    const char *names[] = {"open", "folder", "copy-path", "copy-files", "select-all", "clear-selection"};
+    const char *names[] = {"open", "folder", "copy-path", "copy-files", "select-all", "clear-selection", "invert-selection"};
     gboolean enabled[] = {ready && count == 1, ready && count == 1,
                          ready && count > 0 && !s->clipboard_cancel, ready && count > 0 && !s->clipboard_cancel,
-                         ready && s->total > 0, ready && count > 0};
+                         ready && s->total > 0, ready && count > 0, ready && s->total > 0};
     for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
         GAction *a = g_action_map_lookup_action(G_ACTION_MAP(s->app), names[i]);
         if (a) g_simple_action_set_enabled(G_SIMPLE_ACTION(a), enabled[i]);
@@ -702,7 +811,11 @@ static void row_activated(GtkColumnView *view, guint pos, gpointer data) {
     if (!results_current(s)) return;
     g_autoptr(GObject) obj = g_list_model_get_item(G_LIST_MODEL(s->rows), pos);
     const Row *r = obj ? fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(obj)) : NULL;
-    if (r && results_current(s)) launch_path(s, r->full);
+    if (r && results_current(s)) {
+        gboolean mouse = s->activation_source && s->activation_position == pos;
+        gboolean reveal = mouse && s->activation_column == 1 && s->config->double_click_path;
+        launch_file(s, r->full, reveal, mouse);
+    }
 }
 static gboolean
 context_cleanup(gpointer data) {
@@ -810,7 +923,7 @@ context_popup(AppState *s, const GdkRectangle *rect) {
     s->context_open = TRUE;
     gtk_popover_popup(s->context);
     fsearch_clipboard_content_snapshot_async(s->store, VIEW_ID, selected,
-        s->displayed_generation, &s->generation, s->clipboard_cancel, context_snapshot_ready, s);
+        s->displayed_generation, &s->events.generation, s->clipboard_cancel, context_snapshot_ready, s);
 }
 
 static gboolean focus_first_result(AppState *s) {
@@ -873,7 +986,7 @@ start_copy(AppState *s, gboolean files) {
     update_actions(s);
     gtk_label_set_text(s->status, "Copying…");
     fsearch_clipboard_content_collect_async(s->store, VIEW_ID, selected,
-        s->displayed_generation, &s->generation, files,
+        s->displayed_generation, &s->events.generation, files,
         s->clipboard_cancel, clipboard_ready, s);
 }
 static void
@@ -887,7 +1000,7 @@ context_action(GSimpleAction *action, GVariant *parameter, gpointer data) {
     if (g_str_equal(name, "open") || g_str_equal(name, "folder")) {
         if (s->context_count == 1) {
             const char *path = g_bytes_get_data(s->context_snapshot, NULL);
-            launch_file(s, path, g_str_equal(name, "folder"));
+            launch_file(s, path, g_str_equal(name, "folder"), FALSE);
         }
         return;
     }
@@ -916,6 +1029,18 @@ static void action_dispatch(GSimpleAction *action, GVariant *parameter, gpointer
     if (g_str_equal(name, "focus-search")) { gtk_widget_grab_focus(GTK_WIDGET(s->entry)); gtk_editable_select_region(GTK_EDITABLE(s->entry), 0, -1); return; }
     if (g_str_equal(name, "quit")) { gtk_window_close(s->window); return; }
     if (g_str_equal(name, "focus-results")) { focus_first_result(s); return; }
+    if (g_str_equal(name, "search")) { request_search(s, TRUE); return; }
+    if (g_str_equal(name, "about")) {
+        adw_show_about_dialog(GTK_WIDGET(s->window),
+            "application-name", _("FSearch"),
+            "application-icon", APP_ID,
+            "developer-name", "Christian Boxdörfer",
+            "version", PACKAGE_VERSION,
+            "website", "https://github.com/cboxdoerfer/fsearch",
+            "license-type", GTK_LICENSE_GPL_2_0,
+            NULL);
+        return;
+    }
     if (g_str_equal(name, "reset-columns")) {
         for (guint i = 0; i < N_COLUMNS; i++) gtk_column_view_column_set_fixed_width(s->columns[i], default_widths[i]);
         return;
@@ -923,6 +1048,14 @@ static void action_dispatch(GSimpleAction *action, GVariant *parameter, gpointer
     if (!results_current(s)) { toast(s, "Results are updating. Try again in a moment."); return; }
     if (g_str_equal(name, "select-all")) { gtk_selection_model_select_all(GTK_SELECTION_MODEL(s->selection)); return; }
     if (g_str_equal(name, "clear-selection")) { gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(s->selection)); return; }
+    if (g_str_equal(name, "invert-selection")) {
+        g_autoptr(GtkBitset) selected = gtk_selection_model_get_selection(s->selection);
+        g_autoptr(GtkBitset) mask = gtk_bitset_new_range(0, s->total);
+        g_autoptr(GtkBitset) inverted = gtk_bitset_copy(mask);
+        gtk_bitset_subtract(inverted, selected);
+        gtk_selection_model_set_selection(s->selection, inverted, mask);
+        return;
+    }
     if (g_str_equal(name, "copy-path") || g_str_equal(name, "copy-files")) {
         start_copy(s, g_str_equal(name, "copy-files"));
         return;
@@ -930,8 +1063,8 @@ static void action_dispatch(GSimpleAction *action, GVariant *parameter, gpointer
     g_autoptr(GObject) obj = one_selected(s);
     const Row *r = obj ? fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(obj)) : NULL;
     if (!r || !results_current(s)) return;
-    if (g_str_equal(name, "open")) launch_path(s, r->full);
-    else if (g_str_equal(name, "folder")) launch_file(s, r->full, TRUE);
+    if (g_str_equal(name, "open")) launch_file(s, r->full, FALSE, FALSE);
+    else if (g_str_equal(name, "folder")) launch_file(s, r->full, TRUE, FALSE);
 }
 static void search_option(GSimpleAction *action, GVariant *value, gpointer data) {
     AppState *s = data; gboolean enabled = g_variant_get_boolean(value);
@@ -942,152 +1075,48 @@ static void search_option(GSimpleAction *action, GVariant *value, gpointer data)
     g_simple_action_set_state(action, value); request_search(s, TRUE);
 }
 
-/* Index preferences are staged; appearance preferences apply immediately. */
-typedef struct {
-    AppState *s;
-    AdwPreferencesDialog *dialog;
-    AdwPreferencesGroup *locations, *exclusions;
-    GPtrArray *rows, *excluded_rows;
-    AdwSwitchRow *hidden, *columns[N_COLUMNS];
-} Prefs;
-static void apply_preferences(GtkButton *button, gpointer data) {
-    (void)button; Prefs *p = data; AppState *s = p->s;
-    g_autoptr(FsearchDatabaseIncludeManager) includes = fsearch_database_include_manager_new();
-    g_autoptr(FsearchDatabaseExcludeManager) excludes = fsearch_database_exclude_manager_new();
-    for (guint i = 0; i < p->rows->len; i++) {
-        GtkWidget *row = g_ptr_array_index(p->rows, i);
-        FsearchDatabaseInclude *old = g_object_get_data(G_OBJECT(row), "include");
-        g_autoptr(FsearchDatabaseInclude) include = fsearch_database_include_new(
-            fsearch_database_include_get_path(old),
-            adw_switch_row_get_active(g_object_get_data(G_OBJECT(row), "active")),
-            adw_switch_row_get_active(g_object_get_data(G_OBJECT(row), "one-fs")),
-            adw_switch_row_get_active(g_object_get_data(G_OBJECT(row), "monitor")),
-            adw_switch_row_get_active(g_object_get_data(G_OBJECT(row), "scan")),
-            fsearch_database_include_get_rescan_after(old));
-        fsearch_database_include_manager_add(includes, include);
-    }
-    for (guint i = 0; i < p->excluded_rows->len; i++) {
-        GtkWidget *row = g_ptr_array_index(p->excluded_rows, i);
-        FsearchDatabaseExclude *old = g_object_get_data(G_OBJECT(row), "exclude");
-        g_autoptr(FsearchDatabaseExclude) exclude = fsearch_database_exclude_new(
-            fsearch_database_exclude_get_pattern(old),
-            adw_switch_row_get_active(g_object_get_data(G_OBJECT(row), "active")),
-            fsearch_database_exclude_get_exclude_type(old),
-            fsearch_database_exclude_get_match_scope(old),
-            fsearch_database_exclude_get_target(old));
-        fsearch_database_exclude_manager_add(excludes, exclude);
-    }
-    fsearch_database_exclude_manager_set_exclude_hidden(excludes, adw_switch_row_get_active(p->hidden));
-    gboolean reindex = !fsearch_database_include_manager_equal(s->config->includes, includes)
-        || !fsearch_database_exclude_manager_equal(s->config->excludes, excludes);
-    if (reindex) {
-        g_set_object(&s->config->includes, includes);
-        g_set_object(&s->config->excludes, excludes);
-        update_index_scope(s);
-    }
-    g_autoptr(GError) error = NULL;
-    if (!save_settings(s, &error)) { adw_preferences_dialog_add_toast(p->dialog, adw_toast_new(error->message)); if (reindex) request_index(s); return; }
-    if (reindex) request_index(s);
-}
-static void prefs_free(gpointer data) {
-    Prefs *p = data; g_ptr_array_unref(p->rows); g_ptr_array_unref(p->excluded_rows); g_free(p);
-}
-static void remove_location(GtkButton *button, gpointer data) {
-    Prefs *p = data;
-    GtkWidget *row = g_object_get_data(G_OBJECT(button), "location-row");
-    gboolean exclusion = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "exclusion"));
-    g_ptr_array_remove(exclusion ? p->excluded_rows : p->rows, row);
-    adw_preferences_group_remove(exclusion ? p->exclusions : p->locations, row);
-}
-static void add_rule_switch(AdwExpanderRow *row, const char *key, const char *title, gboolean active) {
-    AdwSwitchRow *option = ADW_SWITCH_ROW(adw_switch_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(option), title);
-    adw_switch_row_set_active(option, active);
-    adw_expander_row_add_row(row, GTK_WIDGET(option));
-    g_object_set_data(G_OBJECT(row), key, option);
+static void
+apply_interface_config(AppState *s) {
+    FsearchConfig *c = s->config;
+    adw_style_manager_set_color_scheme(adw_style_manager_get_default(),
+        c->enable_dark_theme ? ADW_COLOR_SCHEME_PREFER_DARK : ADW_COLOR_SCHEME_DEFAULT);
+    gtk_column_view_set_single_click_activate(s->view, c->single_click_open);
+    gtk_widget_set_visible(s->statusbar, c->show_statusbar);
+    gtk_widget_set_visible(GTK_WIDGET(s->kind), c->show_filter);
+    gtk_widget_set_visible(s->search_button, c->show_search_button);
+    gtk_widget_set_visible(GTK_WIDGET(s->scan_status), s->indexing && c->show_indexing_status);
+    const char *quit_keys[] = {"<Primary>q", c->exit_on_escape ? "Escape" : NULL, NULL};
+    gtk_application_set_accels_for_action(s->app, "app.quit", quit_keys);
 }
 
-static AdwExpanderRow *append_rule(Prefs *p, const char *label, gboolean exclusion) {
-    AdwExpanderRow *row = ADW_EXPANDER_ROW(adw_expander_row_new());
-    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), label);
-    GtkWidget *remove = gtk_button_new_from_icon_name("list-remove-symbolic");
-    gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
-    gtk_widget_add_css_class(remove, "flat");
-    gtk_widget_set_tooltip_text(remove, exclusion ? "Remove exclusion" : "Remove search location");
-    adw_expander_row_add_suffix(row, remove);
-    g_object_set_data(G_OBJECT(remove), "location-row", row);
-    g_signal_connect(remove, "clicked", G_CALLBACK(remove_location), p);
-    g_object_set_data(G_OBJECT(row), "exclusion", GINT_TO_POINTER(exclusion));
-    g_ptr_array_add(exclusion ? p->excluded_rows : p->rows, row);
-    adw_preferences_group_add(exclusion ? p->exclusions : p->locations, GTK_WIDGET(row));
-    return row;
+static void
+view_option(GSimpleAction *action, GVariant *value, gpointer data) {
+    AppState *s = data;
+    const char *name = g_action_get_name(G_ACTION(action));
+    bool active = g_variant_get_boolean(value);
+    if (g_str_equal(name, "show-statusbar")) s->config->show_statusbar = active;
+    else if (g_str_equal(name, "show-filter")) s->config->show_filter = active;
+    else if (g_str_equal(name, "show-search-button")) s->config->show_search_button = active;
+    g_simple_action_set_state(action, value);
+    apply_interface_config(s);
 }
 
-static void append_include(Prefs *p, FsearchDatabaseInclude *include) {
-    g_autofree char *label = g_filename_display_name(fsearch_database_include_get_path(include));
-    AdwExpanderRow *row = append_rule(p, label, FALSE);
-    g_object_set_data_full(G_OBJECT(row), "include", fsearch_database_include_ref(include),
-                           (GDestroyNotify)fsearch_database_include_unref);
-    add_rule_switch(row, "active", "Enabled", fsearch_database_include_get_active(include));
-    add_rule_switch(row, "one-fs", "Stay on this filesystem", fsearch_database_include_get_one_file_system(include));
-    add_rule_switch(row, "monitor", "Watch for changes", fsearch_database_include_get_monitored(include));
-    add_rule_switch(row, "scan", "Scan after launch", fsearch_database_include_get_scan_after_launch(include));
+static void
+populate_filter_dropdown(AppState *s, const char *selected_name) {
+    FsearchFilterManager *filters = s->config->filters;
+    g_autoptr(GtkStringList) kinds = gtk_string_list_new(NULL);
+    guint selected = 0;
+    for (guint i = 0; i < fsearch_filter_manager_get_num_filters(filters); i++) {
+        g_autoptr(FsearchFilter) filter = fsearch_filter_manager_get_filter(filters, i);
+        gtk_string_list_append(kinds, filter->name);
+        if (selected_name && g_str_equal(filter->name, selected_name)) selected = i;
+    }
+    g_signal_handlers_block_by_func(s->kind, dropdown_changed, s);
+    gtk_drop_down_set_model(s->kind, G_LIST_MODEL(kinds));
+    gtk_drop_down_set_selected(s->kind, g_list_model_get_n_items(G_LIST_MODEL(kinds)) ? selected : GTK_INVALID_LIST_POSITION);
+    g_signal_handlers_unblock_by_func(s->kind, dropdown_changed, s);
 }
 
-static void append_exclude(Prefs *p, FsearchDatabaseExclude *exclude) {
-    g_autofree char *label = g_utf8_make_valid(fsearch_database_exclude_get_pattern(exclude), -1);
-    AdwExpanderRow *row = append_rule(p, label, TRUE);
-    g_object_set_data_full(G_OBJECT(row), "exclude", fsearch_database_exclude_ref(exclude),
-                           (GDestroyNotify)fsearch_database_exclude_unref);
-    g_autofree char *description = g_strdup_printf("%s · %s · %s",
-        fsearch_database_exclude_type_to_string(fsearch_database_exclude_get_exclude_type(exclude)),
-        fsearch_database_exclude_match_scope_to_string(fsearch_database_exclude_get_match_scope(exclude)),
-        fsearch_database_exclude_target_to_string(fsearch_database_exclude_get_target(exclude)));
-    adw_expander_row_set_subtitle(row, description);
-    add_rule_switch(row, "active", "Enabled", fsearch_database_exclude_get_active(exclude));
-}
-
-static void append_location(Prefs *p, const char *path, gboolean exclusion) {
-    g_autofree char *canonical = g_canonicalize_filename(path, NULL);
-    if (exclusion) {
-        g_autoptr(FsearchDatabaseExclude) rule = fsearch_database_exclude_new(canonical, TRUE,
-            FSEARCH_DATABASE_EXCLUDE_TYPE_FIXED, FSEARCH_DATABASE_EXCLUDE_MATCH_SCOPE_FULL_PATH,
-            FSEARCH_DATABASE_EXCLUDE_TARGET_FOLDERS);
-        for (guint i = 0; i < p->excluded_rows->len; i++) {
-            if (fsearch_database_exclude_equal(rule, g_object_get_data(g_ptr_array_index(p->excluded_rows, i), "exclude"))) return;
-        }
-        append_exclude(p, rule);
-    }
-    else {
-        g_autoptr(FsearchDatabaseInclude) include = fsearch_database_include_new(canonical, TRUE, TRUE, FALSE, FALSE, 0);
-        for (guint i = 0; i < p->rows->len; i++) {
-            if (fsearch_database_include_equal_path(include, g_object_get_data(g_ptr_array_index(p->rows, i), "include"))) return;
-        }
-        append_include(p, include);
-    }
-}
-static void folder_chosen(GObject *source, GAsyncResult *result, gpointer data) {
-    AdwPreferencesDialog *dialog = data;
-    Prefs *p = g_object_get_data(G_OBJECT(dialog), "prefs");
-    gboolean exclusion = GPOINTER_TO_INT(g_object_get_data(source, "exclusion"));
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GFile) f = gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(source), result, &error);
-    if (f && gtk_widget_get_root(GTK_WIDGET(dialog))) {
-        g_autofree char *path = g_file_get_path(f);
-        if (path && safe_root(path)) append_location(p, path, exclusion);
-        else adw_preferences_dialog_add_toast(dialog, adw_toast_new("Choose an existing local folder."));
-    }
-    g_object_unref(dialog);
-}
-static void choose_folder(GtkButton *button, gpointer data) {
-    Prefs *p = data;
-    gboolean exclusion = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "exclusion"));
-    g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
-    g_object_set_data(G_OBJECT(dialog), "exclusion", GINT_TO_POINTER(exclusion));
-    gtk_file_dialog_set_title(dialog, exclusion ? "Exclude Folder" : "Add Search Location");
-    gtk_file_dialog_select_folder(dialog, p->s->window, NULL, folder_chosen, g_object_ref(p->dialog));
-}
 static void style_parse_error(GtkCssProvider *provider, GtkCssSection *section, const GError *error, gpointer data) {
     (void)provider; (void)section; (void)data;
     g_error("FSearch results CSS: %s", error->message);
@@ -1104,76 +1133,68 @@ static void apply_view_style(AppState *s) {
     else gtk_widget_remove_css_class(GTK_WIDGET(s->view), "data-table");
     gtk_column_view_set_show_row_separators(s->view, s->row_separators);
 }
-static void appearance_changed(GObject *obj, GParamSpec *pspec, gpointer data) {
-    (void)pspec; Prefs *p = data; AppState *s = p->s;
-    guint option = GPOINTER_TO_UINT(g_object_get_data(obj, "view-option"));
-    gboolean active = adw_switch_row_get_active(ADW_SWITCH_ROW(obj));
-    if (option == VIEW_COMPACT) s->compact = active;
-    else if (option == VIEW_SEPARATORS) s->row_separators = active;
-    else if (option > 0 && option < N_COLUMNS) {
-        s->visible[option] = active;
-        gtk_column_view_column_set_visible(s->columns[option], active);
-    }
-    apply_view_style(s);
-    g_autoptr(GError) error = NULL;
-    if (!save_settings(s, &error)) adw_preferences_dialog_add_toast(p->dialog, adw_toast_new(error->message));
-}
-static void connect_appearance(AdwSwitchRow *row, guint option, Prefs *p) {
-    g_object_set_data(G_OBJECT(row), "view-option", GUINT_TO_POINTER(option));
-    g_signal_connect(row, "notify::active", G_CALLBACK(appearance_changed), p);
-}
 static void
-preferences_clicked(GtkButton *button, gpointer data) {
-    (void)button;
+preferences_changed(FsearchPreferencesChange change, gpointer data) {
     AppState *s = data;
-    g_autoptr(GtkBuilder) builder = gtk_builder_new_from_resource(
-        "/io/github/cboxdoerfer/FSearch/fsearch_application_preferences.ui");
-    Prefs *p = g_new0(Prefs, 1);
-    p->s = s;
-    p->rows = g_ptr_array_new();
-    p->excluded_rows = g_ptr_array_new();
-    p->dialog = ADW_PREFERENCES_DIALOG(gtk_builder_get_object(builder, "preferences"));
-    p->locations = ADW_PREFERENCES_GROUP(gtk_builder_get_object(builder, "locations"));
-    p->exclusions = ADW_PREFERENCES_GROUP(gtk_builder_get_object(builder, "exclusions"));
-    p->hidden = ADW_SWITCH_ROW(gtk_builder_get_object(builder, "exclude_hidden"));
-    g_object_set_data_full(G_OBJECT(p->dialog), "prefs", p, prefs_free);
-
-    GObject *apply = gtk_builder_get_object(builder, "apply");
-    GObject *add = gtk_builder_get_object(builder, "add_location");
-    GObject *exclude = gtk_builder_get_object(builder, "add_exclusion");
-    g_signal_connect(apply, "clicked", G_CALLBACK(apply_preferences), p);
-    g_signal_connect(add, "clicked", G_CALLBACK(choose_folder), p);
-    g_object_set_data(exclude, "exclusion", GINT_TO_POINTER(TRUE));
-    g_signal_connect(exclude, "clicked", G_CALLBACK(choose_folder), p);
-
-    g_autoptr(GPtrArray) includes = fsearch_database_include_manager_get_includes(s->config->includes);
-    for (guint i = 0; i < includes->len; i++) {
-        append_include(p, g_ptr_array_index(includes, i));
+    FsearchConfig *c = s->config;
+    switch (change) {
+        case FSEARCH_PREFERENCES_INTERFACE:
+            apply_interface_config(s);
+            update_actions(s);
+            break;
+        case FSEARCH_PREFERENCES_SEARCH:
+            request_search(s, TRUE);
+            break;
+        case FSEARCH_PREFERENCES_ROWS:
+            results_model_notify_items(s->rows);
+            break;
+        case FSEARCH_PREFERENCES_COLUMNS:
+            s->compact = c->compact_rows;
+            s->row_separators = c->show_row_separators;
+            s->visible[1] = c->show_path_column;
+            s->visible[2] = c->show_type_column;
+            s->visible[3] = c->show_size_column;
+            s->visible[4] = c->show_modified_column;
+            s->visible[5] = c->show_extension_column;
+            for (guint i = 1; i < N_COLUMNS; i++) gtk_column_view_column_set_visible(s->columns[i], s->visible[i]);
+            apply_view_style(s);
+            break;
+        case FSEARCH_PREFERENCES_INDEX:
+            update_index_scope(s);
+            request_index(s);
+            break;
+        case FSEARCH_PREFERENCES_SAVE_ONLY:
+            break;
     }
-    g_autoptr(GPtrArray) excludes = fsearch_database_exclude_manager_get_excludes(s->config->excludes);
-    for (guint i = 0; i < excludes->len; i++) {
-        append_exclude(p, g_ptr_array_index(excludes, i));
-    }
-    adw_switch_row_set_active(p->hidden, fsearch_database_exclude_manager_get_exclude_hidden(s->config->excludes));
-
-    AdwSwitchRow *compact = ADW_SWITCH_ROW(gtk_builder_get_object(builder, "compact"));
-    AdwSwitchRow *separators = ADW_SWITCH_ROW(gtk_builder_get_object(builder, "separators"));
-    adw_switch_row_set_active(compact, s->compact);
-    adw_switch_row_set_active(separators, s->row_separators);
-    connect_appearance(compact, VIEW_COMPACT, p);
-    connect_appearance(separators, VIEW_SEPARATORS, p);
-    g_object_set_data(G_OBJECT(p->dialog), "compact-row", compact);
-
-    const char *column_ids[N_COLUMNS] = {NULL, "path", "type", "size", "modified", "extension"};
-    for (guint i = 1; i < N_COLUMNS; i++) {
-        p->columns[i] = ADW_SWITCH_ROW(gtk_builder_get_object(builder, column_ids[i]));
-        adw_switch_row_set_active(p->columns[i], s->visible[i]);
-        connect_appearance(p->columns[i], i, p);
-    }
-    adw_dialog_present(ADW_DIALOG(p->dialog), GTK_WIDGET(s->window));
 }
-static void preferences_action(GSimpleAction *action, GVariant *param, gpointer data) {
-    (void)action; (void)param; preferences_clicked(NULL, data);
+
+static void
+preferences_filters_changed(FsearchFilterManager *filters, gpointer data) {
+    AppState *s = data;
+    g_autoptr(FsearchFilter) selected = fsearch_filter_manager_get_filter(s->config->filters,
+                                                                        gtk_drop_down_get_selected(s->kind));
+    fsearch_filter_manager_unref(s->config->filters);
+    s->config->filters = fsearch_filter_manager_ref(filters);
+    populate_filter_dropdown(s, selected ? selected->name : NULL);
+    s->results_valid = FALSE;
+    request_search(s, TRUE);
+}
+
+static gboolean
+preferences_save(gpointer data, GError **error) {
+    return save_settings(data, error);
+}
+
+static void
+preferences_action(GSimpleAction *action, GVariant *param, gpointer data) {
+    (void)action; (void)param;
+    AppState *s = data;
+    static const FsearchPreferencesCallbacks callbacks = {
+        .changed = preferences_changed,
+        .apply_filters = preferences_filters_changed,
+        .save = preferences_save,
+    };
+    fsearch_application_preferences_present(s->window, s->config, &callbacks, s);
 }
 static void add_action(AppState *s, const char *name, GCallback cb, const char *accel) {
     g_autoptr(GSimpleAction) a = g_simple_action_new(name, NULL);
@@ -1185,6 +1206,13 @@ static void add_option(AppState *s, const char *name, gboolean active) {
     g_signal_connect(a, "change-state", G_CALLBACK(search_option), s);
     g_action_map_add_action(G_ACTION_MAP(s->app), G_ACTION(a));
 }
+static void
+add_view_option(AppState *s, const char *name, gboolean active) {
+    g_autoptr(GSimpleAction) action = g_simple_action_new_stateful(name, NULL, g_variant_new_boolean(active));
+    g_signal_connect(action, "change-state", G_CALLBACK(view_option), s);
+    g_action_map_add_action(G_ACTION_MAP(s->app), G_ACTION(action));
+}
+
 static void activate(GtkApplication *app, gpointer data) {
     AppState *s = data;
     if (s->window) { if (!s->closing) gtk_window_present(s->window); return; }
@@ -1195,6 +1223,8 @@ static void activate(GtkApplication *app, gpointer data) {
     add_action(s, "preferences", G_CALLBACK(preferences_action), "<Primary>comma");
     add_action(s, "focus-results", G_CALLBACK(action_dispatch), "F6");
     add_action(s, "reset-columns", G_CALLBACK(action_dispatch), NULL);
+    add_action(s, "search", G_CALLBACK(action_dispatch), NULL);
+    add_action(s, "about", G_CALLBACK(action_dispatch), NULL);
     add_action(s, "open", G_CALLBACK(action_dispatch), NULL);
     add_action(s, "folder", G_CALLBACK(action_dispatch), "<Primary>Return");
     add_action(s, "copy-path", G_CALLBACK(action_dispatch), "<Primary><Shift>c");
@@ -1202,6 +1232,10 @@ static void activate(GtkApplication *app, gpointer data) {
     /* Ctrl+A remains native to GtkColumnView and GtkSearchEntry depending on focus. */
     add_action(s, "select-all", G_CALLBACK(action_dispatch), NULL);
     add_action(s, "clear-selection", G_CALLBACK(action_dispatch), NULL);
+    add_action(s, "invert-selection", G_CALLBACK(action_dispatch), NULL);
+    add_view_option(s, "show-statusbar", s->config->show_statusbar);
+    add_view_option(s, "show-filter", s->config->show_filter);
+    add_view_option(s, "show-search-button", s->config->show_search_button);
     add_option(s, "match-case", s->match_case); add_option(s, "match-path", s->match_path); add_option(s, "regex", s->regex);
     s->window = GTK_WINDOW(adw_application_window_new(app));
     gtk_window_set_title(s->window, "FSearch");
@@ -1214,6 +1248,8 @@ static void activate(GtkApplication *app, gpointer data) {
     g_autoptr(GtkBuilder) builder = gtk_builder_new_from_resource("/io/github/cboxdoerfer/FSearch/fsearch_application_window.ui");
     s->toasts = ADW_TOAST_OVERLAY(gtk_builder_get_object(builder, "toasts"));
     s->refresh = GTK_WIDGET(gtk_builder_get_object(builder, "refresh"));
+    s->search_button = GTK_WIDGET(gtk_builder_get_object(builder, "search_button"));
+    s->statusbar = GTK_WIDGET(gtk_builder_get_object(builder, "statusbar"));
     s->entry = GTK_SEARCH_ENTRY(gtk_builder_get_object(builder, "search_entry"));
     s->kind = GTK_DROP_DOWN(gtk_builder_get_object(builder, "filter"));
     s->spinner = GTK_WIDGET(gtk_builder_get_object(builder, "spinner"));
@@ -1225,6 +1261,7 @@ static void activate(GtkApplication *app, gpointer data) {
     s->database_status = GTK_LABEL(gtk_builder_get_object(builder, "database_status"));
     s->database_icon = GTK_WIDGET(gtk_builder_get_object(builder, "database_icon"));
     s->database_spinner = GTK_WIDGET(gtk_builder_get_object(builder, "database_spinner"));
+    s->scan_status = GTK_LABEL(gtk_builder_get_object(builder, "scan_status"));
     s->stack = GTK_WIDGET(gtk_builder_get_object(builder, "stack"));
     s->empty = ADW_STATUS_PAGE(gtk_builder_get_object(builder, "empty"));
     GtkWidget *scroll = GTK_WIDGET(gtk_builder_get_object(builder, "scroll"));
@@ -1234,17 +1271,9 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_accessible_update_property(GTK_ACCESSIBLE(s->kind), GTK_ACCESSIBLE_PROPERTY_LABEL, "File type filter", -1);
     gtk_accessible_update_property(GTK_ACCESSIBLE(gtk_builder_get_object(builder, "menu")), GTK_ACCESSIBLE_PROPERTY_LABEL, "Main menu", -1);
     gtk_accessible_update_property(GTK_ACCESSIBLE(gtk_builder_get_object(builder, "options")), GTK_ACCESSIBLE_PROPERTY_LABEL, "Search options", -1);
-    FsearchFilterManager *filters = s->config->filters;
-    GtkStringList *kinds = gtk_string_list_new(NULL);
-    for (guint i = 0; i < fsearch_filter_manager_get_num_filters(filters); i++) {
-        g_autoptr(FsearchFilter) filter = fsearch_filter_manager_get_filter(filters, i);
-        gtk_string_list_append(kinds, filter->name);
-    }
-    gtk_drop_down_set_model(s->kind, G_LIST_MODEL(kinds));
-    g_object_unref(kinds);
-    if (fsearch_filter_manager_get_num_filters(filters)) gtk_drop_down_set_selected(s->kind, 0);
+    populate_filter_dropdown(s, NULL);
     gtk_widget_set_visible(GTK_WIDGET(s->kind), s->config->show_filter);
-    s->rows = results_model_new(VIEW_ID, &s->generation);
+    s->rows = results_model_new(VIEW_ID, &s->events.generation);
     s->selection = GTK_SELECTION_MODEL(s->rows);
     s->view = GTK_COLUMN_VIEW(gtk_column_view_new(GTK_SELECTION_MODEL(g_object_ref(s->rows))));
     g_object_set_data(G_OBJECT(s->view), "state", s);
@@ -1256,7 +1285,7 @@ static void activate(GtkApplication *app, gpointer data) {
     install_results_style(GTK_WIDGET(s->view));
     gtk_column_view_set_tab_behavior(s->view, GTK_LIST_TAB_ITEM);
     apply_view_style(s);
-    for (guint i = 0; i < N_COLUMNS; i++) { guint c = s->column_order[i]; add_column(s, c, column_titles[c], s->widths[c], c == 1); }
+    for (guint i = 0; i < N_COLUMNS; i++) { guint c = s->column_order[i]; add_column(s, c, _(column_titles[c]), s->widths[c], c == 1); }
     gtk_column_view_sort_by_column(s->view, s->columns[s->sort_column], s->descending ? GTK_SORT_DESCENDING : GTK_SORT_ASCENDING);
     g_signal_connect(gtk_column_view_get_sorter(s->view), "changed", G_CALLBACK(sort_changed), s);
     static const GActionEntry context_entries[] = {
@@ -1283,7 +1312,7 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(s->view));
     gtk_stack_add_named(GTK_STACK(s->stack), scroll, "results");
     gtk_stack_add_named(GTK_STACK(s->stack), GTK_WIDGET(s->empty), "empty");
-    gtk_widget_set_visible(GTK_WIDGET(gtk_builder_get_object(builder, "statusbar")), s->config->show_statusbar);
+    apply_interface_config(s);
     g_signal_connect(s->entry, "search-changed", G_CALLBACK(search_changed), s);
     g_signal_connect(s->entry, "notify::text", G_CALLBACK(search_text_notify), s);
     g_signal_connect(s->entry, "activate", G_CALLBACK(search_activate), s);
@@ -1319,6 +1348,7 @@ int main(int argc, char **argv) {
     g_signal_connect(app, "activate", G_CALLBACK(activate), &state);
     int result = g_application_run(G_APPLICATION(app), argc, argv);
     if (state.poll_id) g_source_remove(state.poll_id);
+    g_clear_handle_id(&state.activation_source, g_source_remove);
     g_clear_handle_id(&state.context_cleanup_id, g_source_remove);
     g_clear_pointer(&state.context_snapshot, g_bytes_unref);
     g_clear_object(&state.context_actions);
@@ -1327,6 +1357,7 @@ int main(int argc, char **argv) {
     g_clear_object(&state.rows);
     g_clear_object(&state.cancel);
     if (state.store) fsearch_database_index_store_unref(state.store);
+    g_free(g_atomic_pointer_exchange(&state.events.progress, NULL));
     g_strfreev(state.roots); config_free(state.config); g_free(state.displayed_term); g_free(state.cache);
     return result;
 }

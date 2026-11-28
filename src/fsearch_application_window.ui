@@ -12,6 +12,44 @@
         <attribute name="label" translatable="yes">_Preferences</attribute>
         <attribute name="action">app.preferences</attribute>
       </item>
+    </section>
+    <section>
+      <submenu>
+        <attribute name="label" translatable="yes">_View</attribute>
+        <item>
+          <attribute name="label" translatable="yes">Show Statusbar</attribute>
+          <attribute name="action">app.show-statusbar</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">Show Filter</attribute>
+          <attribute name="action">app.show-filter</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">Show Search Button</attribute>
+          <attribute name="action">app.show-search-button</attribute>
+        </item>
+      </submenu>
+      <submenu>
+        <attribute name="label" translatable="yes">_Edit</attribute>
+        <item>
+          <attribute name="label" translatable="yes">Select All</attribute>
+          <attribute name="action">app.select-all</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">Deselect All</attribute>
+          <attribute name="action">app.clear-selection</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">Invert Selection</attribute>
+          <attribute name="action">app.invert-selection</attribute>
+        </item>
+      </submenu>
+    </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">About</attribute>
+        <attribute name="action">app.about</attribute>
+      </item>
       <item>
         <attribute name="label" translatable="yes">_Quit</attribute>
         <attribute name="action">app.quit</attribute>
@@ -101,6 +139,13 @@
                   </object>
                 </child>
                 <child>
+                  <object class="GtkButton" id="search_button">
+                    <property name="icon-name">system-search-symbolic</property>
+                    <property name="tooltip-text" translatable="yes">Search</property>
+                    <property name="action-name">app.search</property>
+                  </object>
+                </child>
+                <child>
                   <object class="GtkMenuButton" id="options">
                     <property name="icon-name">view-filter-symbolic</property>
                     <property name="menu-model">search_menu</property>
@@ -146,6 +191,13 @@
                 <property name="xalign">0</property>
                 <property name="ellipsize">end</property>
                 <property name="hexpand">true</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="scan_status">
+                <property name="visible">false</property>
+                <property name="ellipsize">middle</property>
+                <property name="max-width-chars">45</property>
               </object>
             </child>
             <child>

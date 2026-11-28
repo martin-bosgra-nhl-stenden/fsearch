@@ -2,6 +2,7 @@ data/io.github.cboxdoerfer.FSearch.desktop.in.in
 data/io.github.cboxdoerfer.FSearch.metainfo.xml.in
 src/fsearch.c
 src/fsearch_application.c
+src/fsearch_application_preferences.c
 src/fsearch_application_preferences.ui
 src/fsearch_application_window.ui
 src/fsearch_database.c

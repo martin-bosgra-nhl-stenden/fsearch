@@ -8,6 +8,7 @@ G_BEGIN_DECLS
 typedef struct {
     char *full, *name, *path, *type, *size, *modified, *modified_detail, *extension;
     GIcon *icon;
+    GHashTable *highlights;
     gint64 bytes, mtime;
 } Row;
 #define FSEARCH_TYPE_RESULT_ITEM (fsearch_result_item_get_type())
@@ -20,6 +21,7 @@ GType results_model_get_type(void);
 ResultsModel *results_model_new(guint view_id, gint *live_generation);
 void results_model_reset(ResultsModel *model, FsearchDatabaseIndexStore *store, guint count, gint generation);
 void results_model_refresh(ResultsModel *model, guint count, gint generation);
+void results_model_notify_items(ResultsModel *model);
 guint64 results_model_get_requests(ResultsModel *model);
 guint64 results_model_get_materialized(ResultsModel *model);
 
