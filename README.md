@@ -1,15 +1,12 @@
 ![Build Status](https://github.com/cboxdoerfer/fsearch/actions/workflows/build_test.yml/badge.svg)
 [![Translation status](https://hosted.weblate.org/widgets/fsearch/-/svg-badge.svg)](https://hosted.weblate.org/engage/fsearch/?utm_source=widget)
 
-FSearch is a fast file search utility, inspired by Everything Search Engine. It's written in C and based on GTK3.
+FSearch is a fast file search utility, inspired by Everything Search Engine. It's written in C and uses GTK 4 and libadwaita.
 
 * For bug reports and feature requests please use the issue tracker: <https://github.com/cboxdoerfer/fsearch/issues>
 * For discussions and questions about FSearch use the discussion
   forum: <https://github.com/cboxdoerfer/fsearch/discussions>
 * For everything else related to FSearch you can talk to me on Matrix: <https://matrix.to/#/#fsearch:matrix.org>
-
-![](https://raw.githubusercontent.com/cboxdoerfer/fsearch/master/data/screenshots/02-main_window_menubar.png)
-![](https://raw.githubusercontent.com/cboxdoerfer/fsearch/master/data/screenshots/01-main_window_headerbar.png)
 
 ## Features
 
@@ -21,19 +18,19 @@ FSearch is a fast file search utility, inspired by Everything Search Engine. It'
 - Include and exclude specific folders to be indexed
 - Ability to exclude certain files/folders from index using wildcard expressions
 - Fast sort by filename, path, size or modification time
-- Customizable interface (e.g., switch between traditional UI with menubar and client-side decorations)
+- Customizable result columns, sorting and search options
 
 ## Requirements
 
-- GTK 3.24
-- GLib 2.60
-- glibc 2.19 or musl 1.1.15 (other C standard libraries might work too, those are just the ones I verified)
+- GTK 4.24
+- libadwaita 1.10
+- GLib and GIO (as required by GTK)
 - PCRE2 (libpcre2) 10.21
 - ICU 4.4
 
 ## Download
 
-It is recommended to install FSearch from one of the **Stable** packages, unless you know what you're doing.
+The packages listed below are upstream distributions of FSearch and may use a different toolkit version.
 
 The **Development** packages are primarily intended for testing and adventurous users.
 
@@ -57,7 +54,16 @@ The **Development** packages are primarily intended for testing and adventurous 
 
 ## Build Instructions
 
-<https://github.com/cboxdoerfer/fsearch/wiki/Build-instructions>
+With the required development libraries and Meson installed:
+
+```sh
+meson setup build
+meson compile -C build
+meson test -C build --print-errorlogs
+```
+
+Run `./build/src/fsearch` from the source directory. Fedora build dependencies
+are listed in `fsearch.spec`.
 
 ## Localization
 
@@ -74,8 +80,7 @@ And of course: Thank you for taking the time to translate FSearch!
 
 ## Current Limitations
 
-* Sorting lots of results by *Type* can be very slow, since gathering that information is expensive, and the data isn't
-  indexed. This also means that when the view is sorted by *Type*, searching will reset the sort order to *Name*.
+* Sorting lots of results by *Type* can be slow, since gathering that information is expensive and the data isn't indexed.
 
 ## Why yet another search utility?
 
@@ -97,12 +102,6 @@ out whether it makes sense to improve those. However, they're not exactly what I
 ## Looking for a command line interface?
 
 I highly recommend [fzf](https://github.com/junegunn/fzf) or the obvious tools: find and (m)locate
-
-## Why GTK3 and not Qt5?
-
-I like both of them, and my long term goal is to provide console, GTK3 and Qt5 interfaces, or at least make it easy for
-others to build those. However, for the time being it's only GTK3 because I like C more than C++, and I'm more familiar
-with GTK development.
 
 ## Questions?
 

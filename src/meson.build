@@ -100,10 +100,5 @@ fsearch_deps = [
 ]
 fsearch = executable('fsearch', fsearch_sources,
     dependencies: fsearch_deps, install: true)
-fsearch_frontend_test = executable('test_frontend',
-    files('tests/test_frontend.c') + fsearch_model_sources,
-    dependencies: fsearch_deps, install: false)
-test('test_frontend', fsearch_frontend_test,
-    env: ['G_DEBUG=fatal-criticals'], timeout: 180)
 
 subdir('tests')

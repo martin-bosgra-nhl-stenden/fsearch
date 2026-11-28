@@ -20,7 +20,7 @@ typedef struct {
 } FsearchDatabaseJobEvents;
 
 typedef struct {
-    gboolean index, monitor, load_cache, save_only, sort_only;
+    gboolean index, empty_index, monitor, load_cache, save_only, sort_only;
     FsearchDatabaseIncludeManager *includes;
     FsearchDatabaseExcludeManager *excludes;
     FsearchFilterManager *filters;

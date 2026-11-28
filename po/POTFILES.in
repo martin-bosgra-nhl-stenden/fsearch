@@ -8,6 +8,7 @@ src/fsearch_application_window.ui
 src/fsearch_database.c
 src/fsearch_database_file.c
 src/fsearch_database_index_store.c
+src/fsearch_database_job.c
 src/fsearch_database_preferences_widget.c
 src/fsearch_database_preferences_widget.ui
 src/fsearch_file_utils.c
@@ -20,6 +21,7 @@ src/fsearch_listview_popup.c
 src/fsearch_overlay.ui
 src/fsearch_preferences.ui
 src/fsearch_preferences_dialog.c
+src/fsearch_result_model.c
 src/fsearch_result_view.c
 src/fsearch_statusbar.c
 src/fsearch_statusbar.ui

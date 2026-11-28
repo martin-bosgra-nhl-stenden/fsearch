@@ -30,7 +30,7 @@ typedef struct {
     GtkLabel *status, *selected_folders, *selected_files, *database_status;
     GtkWidget *selection_status, *search_icon, *database_icon, *database_spinner;
     GtkLabel *scan_status;
-    GtkWidget *refresh, *spinner, *stack, *search_button, *statusbar;
+    GtkWidget *spinner, *stack, *search_button, *statusbar;
     AdwStatusPage *empty;
     GtkPopover *context;
     GSimpleActionGroup *context_actions;
@@ -208,7 +208,6 @@ static void toast(AppState *s, const char *message) {
     adw_toast_overlay_add_toast(s->toasts, adw_toast_new(message));
 }
 static void update_buttons(AppState *s) {
-    gtk_widget_set_sensitive(s->refresh, !s->indexing && !s->closing);
     gboolean searching = s->busy && !s->indexing;
     gtk_widget_set_visible(s->spinner, searching);
     gtk_widget_set_visible(s->search_icon, !searching);
@@ -285,7 +284,7 @@ publish_results(AppState *s, guint total, guint files, guint folders, gint gener
     }
     else {
         adw_status_page_set_icon_name(s->empty, "system-search-symbolic");
-        adw_status_page_set_title(s->empty, _("No Results"));
+        adw_status_page_set_title(s->empty, _("No Results Found"));
         adw_status_page_set_description(s->empty, NULL);
         gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
     }
@@ -329,7 +328,15 @@ static void job_done(GObject *source, GAsyncResult *async, gpointer data) {
         s->store = r->store; r->store = NULL;
         s->database_total = r->database_total;
         s->saved_generation = r->generation;
-        s->pending_search = TRUE;
+        s->pending_search = s->store != NULL;
+        if (!s->store) {
+            s->displayed_generation = r->generation;
+            adw_status_page_set_icon_name(s->empty, "folder-symbolic");
+            adw_status_page_set_title(s->empty, _("No Search Locations"));
+            adw_status_page_set_description(s->empty, _("Add a search location in Preferences."));
+            gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
+            update_status(s);
+        }
         if (r->cache_failed) toast(s, _("Could not save the database."));
     } else if (r && !was_index && !s->pending_index && !s->pending_search) {
         s->database_total = r->database_total;
@@ -354,7 +361,7 @@ static void job_done(GObject *source, GAsyncResult *async, gpointer data) {
         if (was_index) s->pending_search = FALSE;
         gtk_label_set_text(s->status, error->message);
         adw_status_page_set_icon_name(s->empty, "dialog-error-symbolic");
-        adw_status_page_set_title(s->empty, was_index ? "Index Unavailable" : "Search Failed");
+        adw_status_page_set_title(s->empty, was_index ? _("Index Unavailable") : _("Search Failed"));
         adw_status_page_set_description(s->empty, error->message);
         gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
         s->displayed_generation = g_atomic_int_get(&s->events.generation);
@@ -385,19 +392,6 @@ static void start_pending(AppState *s) {
         gtk_popover_popdown(s->context);
         return;
     }
-    if (s->pending_index && !s->roots[0]) {
-        s->pending_index = s->pending_search = FALSE;
-        clear_results(s);
-        g_clear_pointer(&s->store, fsearch_database_index_store_unref);
-        s->database_total = 0;
-        adw_status_page_set_icon_name(s->empty, "folder-symbolic");
-        adw_status_page_set_title(s->empty, "No Search Locations");
-        adw_status_page_set_description(s->empty, "Add a search location in Preferences.");
-        gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
-        update_buttons(s);
-        update_status(s);
-        return;
-    }
     const char *term = s->pending_sort && !s->config->search_as_you_type && s->displayed_term
         ? s->displayed_term : gtk_editable_get_text(GTK_EDITABLE(s->entry));
     if (!s->pending_index && s->config->hide_results_on_empty_search && !*term) {
@@ -405,7 +399,7 @@ static void start_pending(AppState *s) {
         clear_results(s);
         s->displayed_generation = g_atomic_int_get(&s->events.generation);
         adw_status_page_set_icon_name(s->empty, "system-search-symbolic");
-        adw_status_page_set_title(s->empty, "Search Files and Folders");
+        adw_status_page_set_title(s->empty, _("Search Files and Folders"));
         adw_status_page_set_description(s->empty, NULL);
         gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
         update_buttons(s);
@@ -418,17 +412,22 @@ static void start_pending(AppState *s) {
     if (j->index) {
         clear_results(s);
         s->pending_index = FALSE; s->pending_search = FALSE;
-        j->includes = fsearch_database_include_manager_copy(s->config->includes);
-        j->excludes = fsearch_database_exclude_manager_copy(s->config->excludes);
-        j->monitor = s->monitor; j->load_cache = s->load_cache; s->load_cache = FALSE;
-        g_free(s->cache);
-        s->cache = fsearch_database_job_cache_path(s->config);
-        j->cache = g_strdup(s->cache);
+        j->empty_index = !s->roots[0];
+        if (!j->empty_index) {
+            j->includes = fsearch_database_include_manager_copy(s->config->includes);
+            j->excludes = fsearch_database_exclude_manager_copy(s->config->excludes);
+            j->monitor = s->monitor;
+            j->load_cache = s->load_cache;
+            g_free(s->cache);
+            s->cache = fsearch_database_job_cache_path(s->config);
+            j->cache = g_strdup(s->cache);
+        }
+        s->load_cache = FALSE;
         j->store = g_steal_pointer(&s->store);
         gtk_label_set_text(s->status, _("0 Items"));
         gtk_label_set_text(s->database_status, j->load_cache ? _("Loading…") : _("Scanning…"));
         adw_status_page_set_icon_name(s->empty, "folder-symbolic");
-        adw_status_page_set_title(s->empty, j->load_cache ? "Loading Index" : "Indexing Folders");
+        adw_status_page_set_title(s->empty, j->load_cache ? _("Loading Database…") : _("Updating Database…"));
         adw_status_page_set_description(s->empty, NULL);
         gtk_stack_set_visible_child_name(GTK_STACK(s->stack), "empty");
     } else {
@@ -476,12 +475,14 @@ static void request_search(AppState *s, gboolean reset) {
     if (reset) s->pending_sort = FALSE;
     else if (!s->pending_search) s->pending_sort = TRUE;
     s->pending_search = TRUE;
+    update_actions(s);
     if (s->busy && !s->indexing) g_cancellable_cancel(s->cancel);
     start_pending(s);
 }
 static void request_index(AppState *s) {
     if (s->closing) return;
     s->load_cache = FALSE; s->pending_index = TRUE; s->pending_sort = FALSE;
+    update_actions(s);
     if (s->busy) g_cancellable_cancel(s->cancel);
     start_pending(s);
 }
@@ -533,7 +534,9 @@ static gboolean monitor_tick(gpointer data) {
         g_autofree char *text = g_filename_display_name(progress);
         gtk_label_set_text(s->scan_status, text);
     }
-    refresh_results(s);
+    if (!refresh_results(s)) {
+        update_actions(s);
+    }
     return G_SOURCE_CONTINUE;
 }
 static void search_changed(GtkSearchEntry *entry, gpointer data) {
@@ -740,7 +743,7 @@ launch_complete(gboolean ok, const char *message, gpointer data) {
             else if (request->after_open == ACTION_AFTER_OPEN_CLOSE) gtk_window_close(window);
         }
         else if (message && request->show_error) {
-            AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Something went wrong."), message));
+            AdwAlertDialog *dialog = ADW_ALERT_DIALOG(adw_alert_dialog_new(_("Error when opening file"), message));
             adw_alert_dialog_add_response(dialog, "close", _("Close"));
             adw_alert_dialog_set_close_response(dialog, "close");
             adw_dialog_present(ADW_DIALOG(dialog), GTK_WIDGET(window));
@@ -790,6 +793,8 @@ static GObject *one_selected(AppState *s) {
 }
 static void update_actions(AppState *s) {
     if (!s->app || !s->selection) return;
+    GAction *refresh = g_action_map_lookup_action(G_ACTION_MAP(s->app), "refresh");
+    g_simple_action_set_enabled(G_SIMPLE_ACTION(refresh), !s->indexing && !s->closing && !s->pending_index);
     g_autoptr(GtkBitset) bits = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(s->selection));
     guint64 count = gtk_bitset_get_size(bits);
     gboolean ready = results_current(s);
@@ -959,11 +964,11 @@ clipboard_ready(GObject *source, GAsyncResult *result, gpointer data) {
         if (clipboard) {
             g_autoptr(GdkContentProvider) provider = fsearch_clipboard_content_create_provider(clipboard);
             if (!gdk_clipboard_set_content(gtk_widget_get_clipboard(GTK_WIDGET(s->window)), provider)) {
-                toast(s, "Could not copy to the clipboard.");
+                toast(s, _("Could not copy to the clipboard."));
             }
         }
         else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            toast(s, error ? error->message : "Could not copy to the clipboard.");
+            toast(s, error ? error->message : _("Could not copy to the clipboard."));
         }
         update_actions(s);
         update_status(s);
@@ -984,7 +989,7 @@ start_copy(AppState *s, gboolean files) {
     s->clipboard_cancel = g_cancellable_new();
     g_application_hold(G_APPLICATION(s->app));
     update_actions(s);
-    gtk_label_set_text(s->status, "Copying…");
+    gtk_label_set_text(s->status, _("Copying…"));
     fsearch_clipboard_content_collect_async(s->store, VIEW_ID, selected,
         s->displayed_generation, &s->events.generation, files,
         s->clipboard_cancel, clipboard_ready, s);
@@ -1045,7 +1050,10 @@ static void action_dispatch(GSimpleAction *action, GVariant *parameter, gpointer
         for (guint i = 0; i < N_COLUMNS; i++) gtk_column_view_column_set_fixed_width(s->columns[i], default_widths[i]);
         return;
     }
-    if (!results_current(s)) { toast(s, "Results are updating. Try again in a moment."); return; }
+    if (!results_current(s)) {
+        update_actions(s);
+        return;
+    }
     if (g_str_equal(name, "select-all")) { gtk_selection_model_select_all(GTK_SELECTION_MODEL(s->selection)); return; }
     if (g_str_equal(name, "clear-selection")) { gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(s->selection)); return; }
     if (g_str_equal(name, "invert-selection")) {
@@ -1117,13 +1125,8 @@ populate_filter_dropdown(AppState *s, const char *selected_name) {
     g_signal_handlers_unblock_by_func(s->kind, dropdown_changed, s);
 }
 
-static void style_parse_error(GtkCssProvider *provider, GtkCssSection *section, const GError *error, gpointer data) {
-    (void)provider; (void)section; (void)data;
-    g_error("FSearch results CSS: %s", error->message);
-}
 static void install_results_style(GtkWidget *widget) {
     g_autoptr(GtkCssProvider) provider = gtk_css_provider_new();
-    g_signal_connect(provider, "parsing-error", G_CALLBACK(style_parse_error), NULL);
     gtk_css_provider_load_from_resource(provider, "/io/github/cboxdoerfer/FSearch/fsearch_results.css");
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(widget), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     gtk_widget_add_css_class(widget, "fsearch-results");
@@ -1247,7 +1250,6 @@ static void activate(GtkApplication *app, gpointer data) {
     g_signal_connect(s->window, "close-request", G_CALLBACK(close_requested), s);
     g_autoptr(GtkBuilder) builder = gtk_builder_new_from_resource("/io/github/cboxdoerfer/FSearch/fsearch_application_window.ui");
     s->toasts = ADW_TOAST_OVERLAY(gtk_builder_get_object(builder, "toasts"));
-    s->refresh = GTK_WIDGET(gtk_builder_get_object(builder, "refresh"));
     s->search_button = GTK_WIDGET(gtk_builder_get_object(builder, "search_button"));
     s->statusbar = GTK_WIDGET(gtk_builder_get_object(builder, "statusbar"));
     s->entry = GTK_SEARCH_ENTRY(gtk_builder_get_object(builder, "search_entry"));
@@ -1266,11 +1268,6 @@ static void activate(GtkApplication *app, gpointer data) {
     s->empty = ADW_STATUS_PAGE(gtk_builder_get_object(builder, "empty"));
     GtkWidget *scroll = GTK_WIDGET(gtk_builder_get_object(builder, "scroll"));
     adw_application_window_set_content(ADW_APPLICATION_WINDOW(s->window), GTK_WIDGET(s->toasts));
-    gtk_accessible_update_property(GTK_ACCESSIBLE(s->refresh), GTK_ACCESSIBLE_PROPERTY_LABEL, "Update index", -1);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(s->entry), GTK_ACCESSIBLE_PROPERTY_LABEL, "Search files and folders", -1);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(s->kind), GTK_ACCESSIBLE_PROPERTY_LABEL, "File type filter", -1);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(gtk_builder_get_object(builder, "menu")), GTK_ACCESSIBLE_PROPERTY_LABEL, "Main menu", -1);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(gtk_builder_get_object(builder, "options")), GTK_ACCESSIBLE_PROPERTY_LABEL, "Search options", -1);
     populate_filter_dropdown(s, NULL);
     gtk_widget_set_visible(GTK_WIDGET(s->kind), s->config->show_filter);
     s->rows = results_model_new(VIEW_ID, &s->events.generation);

@@ -461,6 +461,15 @@ test_index_and_clipboard(void) {
     j->filters = fsearch_filter_manager_ref(filters);
     j->sort = DATABASE_INDEX_PROPERTY_NAME; j->direction = FSEARCH_SORT_DIRECTION_ASCENDING;
     search = test_job(j); g_assert_cmpuint(search->total, ==, COUNT); result_free(search);
+    j = g_new0(Job, 1);
+    j->index = TRUE;
+    j->empty_index = TRUE;
+    j->store = g_steal_pointer(&idx->store);
+    j->events = &events;
+    result_free(idx);
+    idx = test_job(j);
+    g_assert_null(idx->store);
+    g_assert_cmpuint(idx->database_total, ==, 0);
     result_free(idx);
     g_free(g_atomic_pointer_exchange(&events.progress, NULL));
     for (guint i = 0; i < COUNT; i++) {

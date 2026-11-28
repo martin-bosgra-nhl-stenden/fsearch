@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define G_LOG_DOMAIN "fsearch-result-model"
+#include <glib/gi18n.h>
 #include "fsearch_result_model.h"
 
 static void row_free(gpointer p) {
@@ -46,8 +47,8 @@ static Row *row_from_info(FsearchDatabaseEntryInfo *e) {
 
     gboolean uncertain = FALSE;
     g_autofree char *mime = folder ? g_strdup("inode/directory") : g_content_type_guess(row->full, NULL, 0, &uncertain);
-    row->type = folder ? g_strdup("Folder") : (mime ? g_content_type_get_description(mime) : g_strdup("File"));
-    if (!row->type) row->type = g_strdup("File");
+    row->type = folder ? g_strdup(_("Folder")) : (mime ? g_content_type_get_description(mime) : g_strdup(_("File")));
+    if (!row->type) row->type = g_strdup(_("File"));
     row->icon = mime ? g_content_type_get_icon(mime) : NULL;
     if (!row->icon) row->icon = g_themed_icon_new(folder ? "folder" : "text-x-generic");
     off_t bytes = fsearch_database_entry_info_get_size(e);

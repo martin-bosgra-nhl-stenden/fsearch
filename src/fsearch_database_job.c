@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define G_LOG_DOMAIN "fsearch-database"
 #include <glib/gstdio.h>
+#include <glib/gi18n.h>
 #include <string.h>
 #include "fsearch_database_job.h"
 #include "fsearch_database_file.h"
@@ -101,6 +102,16 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
     } else if (j->index) {
         /* Destroy the previous store here: its final unref joins monitor threads. */
         g_clear_pointer(&j->store, fsearch_database_index_store_unref);
+        if (j->empty_index) {
+            r->generation = g_atomic_int_get(&j->events->generation);
+            if (g_task_return_error_if_cancelled(task)) {
+                result_free(r);
+            }
+            else {
+                g_task_return_pointer(task, r, result_free);
+            }
+            return;
+        }
         FsearchDatabaseIncludeManager *includes = j->includes;
         FsearchDatabaseExcludeManager *excludes = j->excludes;
         if (j->load_cache) {
@@ -111,7 +122,7 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
             fsearch_database_index_store_start(r->store, cancel);
             if (!fsearch_database_index_store_is_running(r->store)) {
                 result_free(r);
-                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Indexing did not complete");
+                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", _("Indexing did not complete"));
                 return;
             }
             if (!g_cancellable_is_cancelled(cancel)) r->cache_failed = !save_index(r->store, j->cache);
@@ -159,7 +170,7 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
         if (!ok) {
             result_free(r);
             if (g_task_return_error_if_cancelled(task)) return;
-            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "Search did not complete");
+            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", _("Search did not complete"));
             return;
         }
     }

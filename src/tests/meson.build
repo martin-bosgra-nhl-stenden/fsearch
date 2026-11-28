@@ -96,3 +96,12 @@ test('test_time_utils',
        'G_TEST_BUILDDIR=@0@'.format(meson.current_build_dir()),
      ],
 )
+
+test_frontend = executable('test_frontend',
+    'test_frontend.c', fsearch_model_sources,
+    dependencies: fsearch_deps,
+)
+test('test_frontend', test_frontend,
+    env: ['G_DEBUG=fatal-criticals'],
+    timeout: 180,
+)
