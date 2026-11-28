@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define G_LOG_DOMAIN "fsearch-database"
 #include <glib/gstdio.h>
-#include "fsearch_gtk4_database.h"
+#include <string.h>
+#include "fsearch_database_job.h"
 #include "fsearch_database_file.h"
 #include "fsearch_database_search_view.h"
 #include "fsearch_filter_manager.h"
@@ -19,7 +20,10 @@ result_free(gpointer p) {
 void
 job_free(gpointer p) {
     Job *j = p;
-    g_strfreev(j->roots); g_strfreev(j->excluded); g_free(j->term); g_free(j->cache);
+    g_clear_object(&j->includes);
+    g_clear_object(&j->excludes);
+    g_clear_pointer(&j->filters, fsearch_filter_manager_unref);
+    g_free(j->term); g_free(j->cache);
     g_clear_pointer(&j->store, fsearch_database_index_store_unref);
     g_clear_pointer(&j->selection, gtk_bitset_unref);
     g_free(j);
@@ -99,46 +103,10 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
         r->generation = g_atomic_int_get(j->generation);
         r->cache_failed = !save_index(j->store, j->cache);
     } else if (j->index) {
-        g_autoptr(FsearchDatabaseIncludeManager) includes = fsearch_database_include_manager_new();
-        g_autoptr(FsearchDatabaseExcludeManager) excludes = fsearch_database_exclude_manager_new_with_defaults();
-        fsearch_database_exclude_manager_set_exclude_hidden(excludes, j->hidden);
-        char **excluded = j->excluded;
-        for (guint i = 0; excluded && excluded[i]; i++) {
-            const char *path = excluded[i];
-            if (!*path) continue;
-            if (!g_path_is_absolute(path)) {
-                result_free(r);
-                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid excluded folder: %s", path);
-                return;
-            }
-            g_autofree char *canonical = g_canonicalize_filename(path, NULL);
-            g_autoptr(FsearchDatabaseExclude) ex = fsearch_database_exclude_new(canonical, TRUE,
-                FSEARCH_DATABASE_EXCLUDE_TYPE_FIXED, FSEARCH_DATABASE_EXCLUDE_MATCH_SCOPE_FULL_PATH,
-                FSEARCH_DATABASE_EXCLUDE_TARGET_FOLDERS);
-            fsearch_database_exclude_manager_add(excludes, ex);
-        }
-        char **roots = j->roots;
-        guint count = 0;
-        g_autoptr(GHashTable) seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-        for (guint i = 0; roots && roots[i]; i++) {
-            const char *path = roots[i];
-            if (!*path) continue;
-            if (!safe_root(path)) {
-                result_free(r);
-                g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid index folder: %s", path);
-                return;
-            }
-            g_autofree char *canonical = g_canonicalize_filename(path, NULL);
-            if (!g_hash_table_add(seen, g_strdup(canonical))) continue;
-            g_autoptr(FsearchDatabaseInclude) inc = fsearch_database_include_new(canonical, TRUE, j->one_fs, j->monitor, FALSE, 0);
-            fsearch_database_include_manager_add(includes, inc);
-            count++;
-        }
-        if (!count) {
-            result_free(r);
-            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose at least one folder");
-            return;
-        }
+        /* Destroy the previous store here: its final unref joins monitor threads. */
+        g_clear_pointer(&j->store, fsearch_database_index_store_unref);
+        FsearchDatabaseIncludeManager *includes = j->includes;
+        FsearchDatabaseExcludeManager *excludes = j->excludes;
         if (j->load_cache) {
             r->loaded = fsearch_database_file_load(j->cache, NULL, &r->store, includes, excludes, store_event, j->generation);
         }
@@ -153,13 +121,18 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
             if (!g_cancellable_is_cancelled(cancel)) r->cache_failed = !save_index(r->store, j->cache);
         }
         r->generation = g_atomic_int_get(j->generation);
-        if (j->monitor && !g_cancellable_is_cancelled(cancel)) {
+        {
             g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(r->store);
-            fsearch_database_index_store_start_monitoring(r->store);
+            r->database_total = fsearch_database_index_store_get_num_files(r->store)
+                + fsearch_database_index_store_get_num_folders(r->store);
+            if (j->monitor && !g_cancellable_is_cancelled(cancel)) {
+                fsearch_database_index_store_start_monitoring(r->store);
+            }
         }
     } else {
-        g_autoptr(FsearchFilterManager) filters = fsearch_filter_manager_new_with_defaults();
-        g_autoptr(FsearchFilter) filter = fsearch_filter_manager_get_filter(filters, j->filter_index);
+        FsearchFilterManager *filters = j->filters;
+        g_autoptr(FsearchFilter) filter = j->filter_index < fsearch_filter_manager_get_num_filters(filters)
+            ? fsearch_filter_manager_get_filter(filters, j->filter_index) : NULL;
         g_autoptr(FsearchQuery) q = fsearch_query_new(j->term, filter, filters, j->flags, "main");
         gboolean ok;
         {
@@ -182,6 +155,8 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
                     r->files = fsearch_database_search_info_get_num_files(info);
                     r->folders = fsearch_database_search_info_get_num_folders(info);
                 }
+                r->database_total = fsearch_database_index_store_get_num_files(j->store)
+                    + fsearch_database_index_store_get_num_folders(j->store);
                 r->generation = g_atomic_int_get(j->generation);
             }
         }
@@ -194,4 +169,38 @@ job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
     }
     if (g_task_return_error_if_cancelled(task)) { result_free(r); return; }
     g_task_return_pointer(task, r, result_free);
+}
+
+/* Index files must not be reused for a different set of indexing rules. */
+static void checksum_string(GChecksum *sum, const char *str) {
+    g_checksum_update(sum, (const guchar *)str, strlen(str) + 1);
+}
+
+char *
+fsearch_database_job_cache_path(FsearchConfig *config) {
+    g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_autoptr(GPtrArray) includes = fsearch_database_include_manager_get_includes(config->includes);
+    g_autoptr(GPtrArray) excludes = fsearch_database_exclude_manager_get_excludes(config->excludes);
+    for (guint i = 0; i < includes->len; i++) {
+        FsearchDatabaseInclude *include = g_ptr_array_index(includes, i);
+        checksum_string(sum, "include");
+        checksum_string(sum, fsearch_database_include_get_path(include));
+        const guchar flags[] = {fsearch_database_include_get_active(include) != FALSE,
+                                fsearch_database_include_get_one_file_system(include) != FALSE};
+        g_checksum_update(sum, flags, sizeof(flags));
+    }
+    for (guint i = 0; i < excludes->len; i++) {
+        FsearchDatabaseExclude *exclude = g_ptr_array_index(excludes, i);
+        checksum_string(sum, "exclude");
+        checksum_string(sum, fsearch_database_exclude_get_pattern(exclude));
+        const guchar flags[] = {fsearch_database_exclude_get_active(exclude) != FALSE,
+                                fsearch_database_exclude_get_exclude_type(exclude),
+                                fsearch_database_exclude_get_match_scope(exclude),
+                                fsearch_database_exclude_get_target(exclude)};
+        g_checksum_update(sum, flags, sizeof(flags));
+    }
+    const guchar hidden = fsearch_database_exclude_manager_get_exclude_hidden(config->excludes) != FALSE;
+    g_checksum_update(sum, &hidden, 1);
+    g_autofree char *name = g_strdup_printf("index-%s.db", g_checksum_get_string(sum));
+    return g_build_filename(g_get_user_cache_dir(), "fsearch", name, NULL);
 }

@@ -2,19 +2,23 @@
 #pragma once
 #include <gtk/gtk.h>
 #include "fsearch_database_index_store.h"
+#include "fsearch_filter_manager.h"
+#include "fsearch_config.h"
 
 #define VIEW_ID 1u
 
 typedef struct {
     FsearchDatabaseIndexStore *store;
-    guint total, files, folders;
+    guint total, files, folders, database_total;
     gint generation;
     gboolean loaded, cache_failed;
     GtkBitset *selection;
 } Result;
 typedef struct {
-    gboolean index, one_fs, hidden, monitor, load_cache, save_only, sort_only;
-    GStrv roots, excluded;
+    gboolean index, monitor, load_cache, save_only, sort_only;
+    FsearchDatabaseIncludeManager *includes;
+    FsearchDatabaseExcludeManager *excludes;
+    FsearchFilterManager *filters;
     char *term, *cache;
     FsearchDatabaseIndexStore *store;
     FsearchQueryFlags flags;
@@ -30,3 +34,4 @@ void result_free(gpointer result);
 void job_free(gpointer job);
 gboolean safe_root(const char *path);
 void job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel);
+char *fsearch_database_job_cache_path(FsearchConfig *config);

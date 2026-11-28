@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/cboxdoerfer/FSearch">
+    <file>fsearch_application_window.ui</file>
+    <file>fsearch_application_preferences.ui</file>
+    <file>fsearch_results.css</file>
+  </gresource>
+  <gresource prefix="/io/github/cboxdoerfer/FSearch/icons">
+    <file alias="scalable/apps/io.github.cboxdoerfer.FSearch.svg">io.github.cboxdoerfer.FSearch.svg</file>
+  </gresource>
+</gresources>

@@ -10,11 +10,19 @@ typedef struct {
     GIcon *icon;
     gint64 bytes, mtime;
 } Row;
+#define FSEARCH_TYPE_RESULT_ITEM (fsearch_result_item_get_type())
+G_DECLARE_FINAL_TYPE(FsearchResultItem, fsearch_result_item, FSEARCH, RESULT_ITEM, GObject)
+
+const Row *fsearch_result_item_get_row(FsearchResultItem *item);
+
 typedef struct _ResultsModel ResultsModel;
 GType results_model_get_type(void);
 ResultsModel *results_model_new(guint view_id, gint *live_generation);
 void results_model_reset(ResultsModel *model, FsearchDatabaseIndexStore *store, guint count, gint generation);
+void results_model_refresh(ResultsModel *model, guint count, gint generation);
 guint64 results_model_get_requests(ResultsModel *model);
 guint64 results_model_get_materialized(ResultsModel *model);
+
+guint64 fsearch_result_model_count_selected_folders(const GtkBitset *selected, guint files, guint folders, FsearchSortDirection direction);
 
 G_END_DECLS

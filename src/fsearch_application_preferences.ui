@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.24"/>
+  <requires lib="Adw" version="1.10"/>
+  <object class="AdwPreferencesDialog" id="preferences">
+    <child>
+      <object class="AdwPreferencesPage">
+        <property name="name">index</property>
+        <property name="title" translatable="yes">Index</property>
+        <property name="icon-name">folder-symbolic</property>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Index Settings</property>
+            <property name="description" translatable="yes">Changes take effect when applied.</property>
+            <child type="header-suffix">
+              <object class="GtkButton" id="apply">
+                <property name="label" translatable="yes">Apply</property>
+                <property name="valign">center</property>
+                <style><class name="suggested-action"/></style>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup" id="locations">
+            <property name="title" translatable="yes">Search Locations</property>
+            <child type="header-suffix">
+              <object class="GtkButton" id="add_location">
+                <property name="icon-name">list-add-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Add folder…</property>
+                <property name="valign">center</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup" id="exclusions">
+            <property name="title" translatable="yes">Exclusions</property>
+            <child type="header-suffix">
+              <object class="GtkButton" id="add_exclusion">
+                <property name="icon-name">list-add-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Exclude folder…</property>
+                <property name="valign">center</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Indexing</property>
+            <child>
+              <object class="AdwSwitchRow" id="exclude_hidden">
+                <property name="title" translatable="yes">Exclude hidden files and folders</property>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+    <child>
+      <object class="AdwPreferencesPage">
+        <property name="name">results</property>
+        <property name="title" translatable="yes">Results</property>
+        <property name="icon-name">view-list-symbolic</property>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">List Appearance</property>
+            <child>
+              <object class="AdwSwitchRow" id="compact">
+                <property name="title" translatable="yes">Compact rows</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="separators">
+                <property name="title" translatable="yes">Row separators</property>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child>
+          <object class="AdwPreferencesGroup">
+            <property name="title" translatable="yes">Visible Columns</property>
+            <child type="header-suffix">
+              <object class="GtkButton">
+                <property name="label" translatable="yes">Reset Column Widths</property>
+                <property name="valign">center</property>
+                <property name="action-name">app.reset-columns</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="path">
+                <property name="title" translatable="yes">Path</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="type">
+                <property name="title" translatable="yes">Type</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="size">
+                <property name="title" translatable="yes">Size</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="modified">
+                <property name="title" translatable="yes">Date Modified</property>
+              </object>
+            </child>
+            <child>
+              <object class="AdwSwitchRow" id="extension">
+                <property name="title" translatable="yes">Extension</property>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>

@@ -1,0 +1,210 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<interface>
+  <requires lib="gtk" version="4.24"/>
+  <requires lib="Adw" version="1.10"/>
+  <menu id="main_menu">
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_Update Index</attribute>
+        <attribute name="action">app.refresh</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_Preferences</attribute>
+        <attribute name="action">app.preferences</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_Quit</attribute>
+        <attribute name="action">app.quit</attribute>
+      </item>
+    </section>
+  </menu>
+  <menu id="search_menu">
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">Match Case</attribute>
+        <attribute name="action">app.match-case</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Search Full Paths</attribute>
+        <attribute name="action">app.match-path</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">Regular Expression</attribute>
+        <attribute name="action">app.regex</attribute>
+      </item>
+    </section>
+  </menu>
+  <menu id="result_menu">
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_Open</attribute>
+        <attribute name="action">result.open</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_Open Folder</attribute>
+        <attribute name="action">result.folder</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_Copy</attribute>
+        <attribute name="action">result.copy</attribute>
+        <attribute name="accel">&lt;Control&gt;c</attribute>
+      </item>
+      <submenu>
+        <attribute name="label" translatable="yes">Copy as Text</attribute>
+        <item>
+          <attribute name="label" translatable="yes">Name</attribute>
+          <attribute name="action">result.copy-name</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">Path</attribute>
+          <attribute name="action">result.copy-path</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">Path + Name</attribute>
+          <attribute name="action">result.copy-full-path</attribute>
+          <attribute name="accel">&lt;Control&gt;&lt;Shift&gt;c</attribute>
+        </item>
+      </submenu>
+    </section>
+  </menu>
+  <object class="AdwToastOverlay" id="toasts">
+    <property name="child">
+      <object class="AdwToolbarView">
+        <child type="top">
+          <object class="AdwHeaderBar">
+            <property name="centering-policy">loose</property>
+            <child type="start">
+              <object class="GtkButton" id="refresh">
+                <property name="icon-name">view-refresh-symbolic</property>
+                <property name="tooltip-text" translatable="yes">Update index (F5)</property>
+                <property name="action-name">app.refresh</property>
+                <style><class name="flat"/></style>
+              </object>
+            </child>
+            <property name="title-widget">
+              <object class="GtkBox">
+                <property name="spacing">6</property>
+                <property name="hexpand">true</property>
+                <child>
+                  <object class="GtkSearchEntry" id="search_entry">
+                    <property name="hexpand">true</property>
+                    <property name="width-request">180</property>
+                    <property name="placeholder-text" translatable="yes">Search…</property>
+                    <property name="search-delay">100</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkDropDown" id="filter">
+                    <property name="tooltip-text" translatable="yes">Filter results</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkMenuButton" id="options">
+                    <property name="icon-name">view-filter-symbolic</property>
+                    <property name="menu-model">search_menu</property>
+                    <property name="tooltip-text" translatable="yes">Search options</property>
+                  </object>
+                </child>
+              </object>
+            </property>
+            <child type="end">
+              <object class="GtkMenuButton" id="menu">
+                <property name="icon-name">open-menu-symbolic</property>
+                <property name="menu-model">main_menu</property>
+                <property name="tooltip-text" translatable="yes">Main menu</property>
+                <style><class name="flat"/></style>
+              </object>
+            </child>
+          </object>
+        </child>
+        <property name="content">
+          <object class="GtkStack" id="stack">
+            <property name="vexpand">true</property>
+          </object>
+        </property>
+        <child type="bottom">
+          <object class="GtkBox" id="statusbar">
+            <property name="spacing">6</property>
+            <property name="margin-start">3</property>
+            <property name="margin-end">3</property>
+            <child>
+              <object class="GtkImage" id="search_icon">
+                <property name="icon-name">edit-find-symbolic</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkSpinner" id="spinner">
+                <property name="visible">false</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="status">
+                <property name="label" translatable="yes">0 Items</property>
+                <property name="tooltip-text" translatable="yes">Number of Search Results</property>
+                <property name="xalign">0</property>
+                <property name="ellipsize">end</property>
+                <property name="hexpand">true</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkBox" id="selection_status">
+                <property name="spacing">6</property>
+                <property name="visible">false</property>
+                <child>
+                  <object class="GtkSeparator">
+                    <property name="orientation">vertical</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkImage">
+                    <property name="icon-name">folder-symbolic</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="selected_folders">
+                    <property name="tooltip-text" translatable="yes">Number of selected folders</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkImage">
+                    <property name="icon-name">text-x-generic-symbolic</property>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkLabel" id="selected_files">
+                    <property name="tooltip-text" translatable="yes">Number of selected files</property>
+                  </object>
+                </child>
+              </object>
+            </child>
+            <child>
+              <object class="GtkSeparator">
+                <property name="orientation">vertical</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkImage" id="database_icon">
+                <property name="icon-name">system-file-manager-symbolic</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkSpinner" id="database_spinner">
+                <property name="visible">false</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkLabel" id="database_status">
+                <property name="label" translatable="yes">0 Items</property>
+                <property name="tooltip-text" translatable="yes">Number of database items</property>
+              </object>
+            </child>
+          </object>
+        </child>
+      </object>
+    </property>
+  </object>
+  <object class="GtkScrolledWindow" id="scroll"/>
+  <object class="AdwStatusPage" id="empty"/>
+</interface>

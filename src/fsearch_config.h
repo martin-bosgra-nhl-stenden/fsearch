@@ -61,8 +61,11 @@ struct _FsearchConfig {
     bool restore_window_size;
     int32_t window_width;
     int32_t window_height;
+    bool window_maximized;
 
     // Interface
+    bool compact_rows;
+    bool show_row_separators;
     bool show_base_2_units;
     bool highlight_search_terms;
     bool single_click_open;
@@ -110,6 +113,7 @@ struct _FsearchConfig {
     uint32_t type_column_pos;
     uint32_t size_column_pos;
     uint32_t modified_column_pos;
+    uint32_t extension_column_pos;
 
     FsearchFilterManager *filters;
 
@@ -124,10 +128,16 @@ bool
 config_load(FsearchConfig *config);
 
 bool
+config_load_from_file(FsearchConfig *config, const char *path);
+
+bool
 config_load_default(FsearchConfig *config);
 
 bool
 config_save(FsearchConfig *config);
+
+bool
+config_save_to_file(FsearchConfig *config, const char *path);
 
 void
 config_build_dir(char *path, size_t len);

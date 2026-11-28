@@ -97,6 +97,7 @@ static const FsearchKeyData WINDOW_SECTION[] = {
     CONF_BOOL(restore_window_size, true),
     CONF_INT(window_width, 850),
     CONF_INT(window_height, 600),
+    CONF_BOOL(window_maximized, false),
 };
 
 static const FsearchKeyData APPLICATIONS_SECTION[] = {
@@ -104,6 +105,8 @@ static const FsearchKeyData APPLICATIONS_SECTION[] = {
 };
 
 static const FsearchKeyData INTERFACE_SECTION[] = {
+    CONF_BOOL(compact_rows, true),
+    CONF_BOOL(show_row_separators, false),
     CONF_BOOL(show_base_2_units, false),
     CONF_BOOL(highlight_search_terms, true),
     CONF_BOOL(single_click_open, false),
@@ -141,6 +144,7 @@ static const FsearchKeyData INTERFACE_SECTION[] = {
     CONF_INT(type_column_pos, 2),
     CONF_INT(size_column_pos, 3),
     CONF_INT(modified_column_pos, 4),
+    CONF_INT(extension_column_pos, 5),
 };
 
 static const FsearchKeyData DIALOG_SECTION[] = {
@@ -237,7 +241,7 @@ config_save_key(GKeyFile *key_file,
         g_key_file_set_integer(key_file, key_section, key_name, *(int *)ptr);
         break;
     case TYPE_INT64:
-        g_key_file_set_int64(key_file, key_section, key_name, *(int *)ptr);
+        g_key_file_set_int64(key_file, key_section, key_name, *(int64_t *)ptr);
         break;
     case TYPE_STRING: {
         const char *str = *(const char **)ptr;
@@ -269,9 +273,9 @@ config_load_key(GKeyFile *key_file,
         }
         break;
     case TYPE_INT64:
-        *(int *)ptr = g_key_file_get_int64(key_file, key_section, key_name, &error);
+        *(int64_t *)ptr = g_key_file_get_int64(key_file, key_section, key_name, &error);
         if (error) {
-            *(int *)ptr = key_data->default_val.i64;
+            *(int64_t *)ptr = key_data->default_val.i64;
         }
         break;
     case TYPE_STRING: {
@@ -598,7 +602,7 @@ config_has_legacy_excludes(GKeyFile *key_file) {
 }
 
 bool
-config_load(FsearchConfig *config) {
+config_load_from_file(FsearchConfig *config, const char *config_path) {
     g_assert(config != NULL);
 
     bool result = false;
@@ -606,9 +610,6 @@ config_load(FsearchConfig *config) {
     g_assert(key_file);
 
     g_autoptr(GTimer) timer = g_timer_new();
-
-    gchar config_path[PATH_MAX] = "";
-    config_build_path(config_path, sizeof(config_path));
 
     const char *debug_message = NULL;
 
@@ -670,6 +671,13 @@ config_load(FsearchConfig *config) {
     g_debug(debug_message, seconds * 1000);
 
     return result;
+}
+
+bool
+config_load(FsearchConfig *config) {
+    gchar config_path[PATH_MAX] = "";
+    config_build_path(config_path, sizeof(config_path));
+    return config_load_from_file(config, config_path);
 }
 
 bool
@@ -768,7 +776,7 @@ config_save_excludes(GKeyFile *key_file, FsearchDatabaseExcludeManager *exclude_
 }
 
 bool
-config_save(FsearchConfig *config) {
+config_save_to_file(FsearchConfig *config, const char *config_path) {
     g_assert(config);
 
     bool result = false;
@@ -800,9 +808,6 @@ config_save(FsearchConfig *config) {
     // Excludes
     config_save_excludes(key_file, config->excludes);
 
-    gchar config_path[PATH_MAX] = "";
-    config_build_path(config_path, sizeof(config_path));
-
     const char *debug_message = NULL;
     g_autoptr(GError) error = NULL;
     if (g_key_file_save_to_file(key_file, config_path, &error)) {
@@ -819,6 +824,13 @@ config_save(FsearchConfig *config) {
     g_debug(debug_message, seconds * 1000);
 
     return result;
+}
+
+bool
+config_save(FsearchConfig *config) {
+    gchar config_path[PATH_MAX] = "";
+    config_build_path(config_path, sizeof(config_path));
+    return config_save_to_file(config, config_path);
 }
 
 FsearchConfigCompareResult

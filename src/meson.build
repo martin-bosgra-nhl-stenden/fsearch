@@ -82,23 +82,28 @@ libfsearch_core_dep = declare_dependency(
 )
 
 
-fsearch_gtk4_sources = files(
-    'fsearch_gtk4.c',
-    'fsearch_gtk4_clipboard.c',
-    'fsearch_gtk4_database.c',
-    'fsearch_gtk4_result_model.c',
+fsearch_model_sources = files(
+    'fsearch_clipboard_content.c',
+    'fsearch_database_job.c',
+    'fsearch_result_model.c',
 )
-fsearch_gtk4_deps = [
+fsearch_resources = gnome.compile_resources('fsearch_resources',
+    'fsearch_application.gresource.xml',
+    source_dir: ['.', '../data'],
+    c_name: 'fsearch_application',
+)
+fsearch_sources = files('fsearch_application.c') + fsearch_model_sources + fsearch_resources
+fsearch_deps = [
     libfsearch_core_dep,
     dependency('gtk4', version: '>= 4.24'),
     dependency('libadwaita-1', version: '>= 1.10'),
 ]
-fsearch = executable('fsearch', fsearch_gtk4_sources,
-    dependencies: fsearch_gtk4_deps, install: false)
-fsearch_gtk4_tests = executable('test_fsearch_gtk4', fsearch_gtk4_sources,
-    dependencies: fsearch_gtk4_deps,
-    c_args: ['-DFSEARCH_GTK4_ENABLE_TESTS'], install: false)
-test('test_gtk4_frontend', fsearch_gtk4_tests,
-    args: ['--self-test'], env: ['G_DEBUG=fatal-criticals'], timeout: 180)
+fsearch = executable('fsearch', fsearch_sources,
+    dependencies: fsearch_deps, install: false)
+fsearch_frontend_test = executable('test_frontend',
+    files('tests/test_frontend.c') + fsearch_model_sources,
+    dependencies: fsearch_deps, install: false)
+test('test_frontend', fsearch_frontend_test,
+    env: ['G_DEBUG=fatal-criticals'], timeout: 180)
 
 subdir('tests')

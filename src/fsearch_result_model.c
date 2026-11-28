@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #define G_LOG_DOMAIN "fsearch-result-model"
-#include "fsearch_gtk4_result_model.h"
+#include "fsearch_result_model.h"
 
 static void row_free(gpointer p) {
     Row *r = p;
@@ -40,6 +40,40 @@ static Row *row_from_info(FsearchDatabaseEntryInfo *e) {
     return row;
 }
 
+struct _FsearchResultItem {
+    GObject parent_instance;
+    Row *row;
+};
+
+G_DEFINE_TYPE(FsearchResultItem, fsearch_result_item, G_TYPE_OBJECT)
+
+static guint item_ready_signal;
+
+static void
+fsearch_result_item_finalize(GObject *object) {
+    FsearchResultItem *item = FSEARCH_RESULT_ITEM(object);
+    g_clear_pointer(&item->row, row_free);
+    G_OBJECT_CLASS(fsearch_result_item_parent_class)->finalize(object);
+}
+
+static void
+fsearch_result_item_class_init(FsearchResultItemClass *klass) {
+    G_OBJECT_CLASS(klass)->finalize = fsearch_result_item_finalize;
+    item_ready_signal = g_signal_new("ready", G_TYPE_FROM_CLASS(klass),
+                                     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                                     G_TYPE_NONE, 0);
+}
+
+static void
+fsearch_result_item_init(FsearchResultItem *item) {
+    (void)item;
+}
+
+const Row *
+fsearch_result_item_get_row(FsearchResultItem *item) {
+    return item ? item->row : NULL;
+}
+
 struct _ResultsModel {
     GObject parent;
     FsearchDatabaseIndexStore *store;
@@ -49,6 +83,8 @@ struct _ResultsModel {
     gint generation;
     gint *live_generation; /* AppState outlives the model and every store. */
     GHashTable *items;
+    GHashTable *pending;
+    guint retry_id;
 };
 typedef struct { GObjectClass parent_class; } ResultsModelClass;
 static void results_model_iface_init(GListModelInterface *iface);
@@ -64,35 +100,96 @@ static gboolean remove_dead(gpointer key, gpointer value, gpointer data) {
     g_autoptr(GObject) obj = g_weak_ref_get(value);
     return obj == NULL;
 }
-static GType results_item_type(GListModel *model) { (void)model; return G_TYPE_OBJECT; }
+static GType results_item_type(GListModel *model) { (void)model; return fsearch_result_item_get_type(); }
 static guint results_count(GListModel *model) { return ((ResultsModel *)model)->count; }
-static gpointer results_item(GListModel *model, guint pos) {
+/* A failed trylock is not a missing entry. Keep the item and complete it
+ * when the index becomes available. Never wait for the index on the GTK thread. */
+static gboolean
+load_item(ResultsModel *m, FsearchResultItem *item, guint pos) {
+    if (m->generation != g_atomic_int_get(m->live_generation)) {
+        return TRUE;
+    }
+    if (!fsearch_database_index_store_trylock(m->store)) {
+        return FALSE;
+    }
+    g_autoptr(FsearchDatabaseEntryInfo) info = NULL;
+    if (m->generation == g_atomic_int_get(m->live_generation)) {
+        info = fsearch_database_index_store_get_entry_info(m->store, pos, m->view_id,
+            FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH_FULL | FSEARCH_DATABASE_ENTRY_INFO_FLAG_NAME |
+            FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH | FSEARCH_DATABASE_ENTRY_INFO_FLAG_SIZE |
+            FSEARCH_DATABASE_ENTRY_INFO_FLAG_MODIFICATION_TIME | FSEARCH_DATABASE_ENTRY_INFO_FLAG_EXTENSION);
+    }
+    fsearch_database_index_store_unlock(m->store);
+    g_assert_null(item->row);
+    item->row = row_from_info(info);
+    return TRUE;
+}
+
+static gboolean
+retry_items(gpointer data) {
+    ResultsModel *m = data;
+    m->retry_id = 0;
+    if (m->generation != g_atomic_int_get(m->live_generation)) {
+        g_hash_table_remove_all(m->pending);
+        return G_SOURCE_REMOVE;
+    }
+    g_autoptr(GPtrArray) ready = g_ptr_array_new_with_free_func(g_object_unref);
+    GHashTableIter iter;
+    gpointer key;
+    g_hash_table_iter_init(&iter, m->pending);
+    gint64 deadline = g_get_monotonic_time() + 8 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline && g_hash_table_iter_next(&iter, &key, NULL)) {
+        GWeakRef *ref = g_hash_table_lookup(m->items, key);
+        g_autoptr(GObject) obj = ref ? g_weak_ref_get(ref) : NULL;
+        if (!obj) {
+            g_hash_table_iter_remove(&iter);
+        }
+        else if (load_item(m, FSEARCH_RESULT_ITEM(obj), GPOINTER_TO_UINT(key))) {
+            g_hash_table_iter_remove(&iter);
+            if (fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(obj))) {
+                g_ptr_array_add(ready, g_steal_pointer(&obj));
+            }
+        }
+        else {
+            break;
+        }
+    }
+    if (g_hash_table_size(m->pending)) {
+        m->retry_id = g_timeout_add(50, retry_items, m);
+    }
+    /* Signal outside hash-table iteration; GTK may rebind cells synchronously. */
+    for (guint i = 0; i < ready->len; i++) {
+        g_signal_emit(g_ptr_array_index(ready, i), item_ready_signal, 0);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer
+results_item(GListModel *model, guint pos) {
     ResultsModel *m = (ResultsModel *)model;
     m->requests++;
     if (pos >= m->count || !m->store) return NULL;
-    GWeakRef *ref = g_hash_table_lookup(m->items, GUINT_TO_POINTER(pos));
+    gpointer key = GUINT_TO_POINTER(pos);
+    GWeakRef *ref = g_hash_table_lookup(m->items, key);
     GObject *obj = ref ? g_weak_ref_get(ref) : NULL;
     if (obj) return obj;
     if (++m->materialized % 256 == 0) g_hash_table_foreach_remove(m->items, remove_dead, NULL);
-    g_autoptr(FsearchDatabaseEntryInfo) info = NULL;
-    {
-        g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(m->store);
-        if (m->generation == g_atomic_int_get(m->live_generation)) {
-            info = fsearch_database_index_store_get_entry_info(m->store, pos, m->view_id,
-                FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH_FULL | FSEARCH_DATABASE_ENTRY_INFO_FLAG_NAME |
-                FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH | FSEARCH_DATABASE_ENTRY_INFO_FLAG_SIZE |
-                FSEARCH_DATABASE_ENTRY_INFO_FLAG_MODIFICATION_TIME | FSEARCH_DATABASE_ENTRY_INFO_FLAG_EXTENSION);
+    obj = g_object_new(fsearch_result_item_get_type(), NULL);
+    ref = g_new0(GWeakRef, 1);
+    g_weak_ref_init(ref, obj);
+    g_hash_table_replace(m->items, key, ref);
+    if (!load_item(m, FSEARCH_RESULT_ITEM(obj), pos)) {
+        g_hash_table_add(m->pending, key);
+        if (!m->retry_id) {
+            m->retry_id = g_timeout_add(50, retry_items, m);
         }
     }
-    Row *row = row_from_info(info);
-    /* If monitoring changed this view, never resolve an old position to a new file.
-     * A main-loop tick replaces the entire invalidated model shortly afterward. */
-    obj = g_object_new(G_TYPE_OBJECT, NULL);
-    if (row) g_object_set_data_full(obj, "row", row, row_free);
-    ref = g_new0(GWeakRef, 1); g_weak_ref_init(ref, obj);
-    g_hash_table_replace(m->items, GUINT_TO_POINTER(pos), ref);
+    else {
+        g_hash_table_remove(m->pending, key);
+    }
     return obj;
 }
+
 static void results_model_iface_init(GListModelInterface *iface) {
     iface->get_item_type = results_item_type; iface->get_n_items = results_count; iface->get_item = results_item;
 }
@@ -138,6 +235,8 @@ results_selection_iface_init(GtkSelectionModelInterface *iface) {
 }
 static void results_model_finalize(GObject *obj) {
     ResultsModel *m = (ResultsModel *)obj;
+    g_clear_handle_id(&m->retry_id, g_source_remove);
+    g_clear_pointer(&m->pending, g_hash_table_unref);
     g_clear_pointer(&m->items, g_hash_table_unref);
     g_clear_pointer(&m->selected, gtk_bitset_unref);
     g_clear_pointer(&m->store, fsearch_database_index_store_unref);
@@ -150,7 +249,7 @@ results_model_get_property(GObject *obj, guint id, GValue *value, GParamSpec *ps
     ResultsModel *m = (ResultsModel *)obj;
     switch (id) {
     case PROP_N_ITEMS: g_value_set_uint(value, m->count); break;
-    case PROP_ITEM_TYPE: g_value_set_gtype(value, G_TYPE_OBJECT); break;
+    case PROP_ITEM_TYPE: g_value_set_gtype(value, fsearch_result_item_get_type()); break;
     default: G_OBJECT_WARN_INVALID_PROPERTY_ID(obj, id, pspec);
     }
 }
@@ -161,16 +260,19 @@ results_model_class_init(ResultsModelClass *klass) {
     object_class->get_property = results_model_get_property;
     results_properties[PROP_N_ITEMS] = g_param_spec_uint("n-items", NULL, NULL, 0, G_MAXUINT, 0,
         G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
-    results_properties[PROP_ITEM_TYPE] = g_param_spec_gtype("item-type", NULL, NULL, G_TYPE_OBJECT,
+    results_properties[PROP_ITEM_TYPE] = g_param_spec_gtype("item-type", NULL, NULL, fsearch_result_item_get_type(),
         G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
     g_object_class_install_properties(object_class, N_PROPERTIES, results_properties);
 }
 static void results_model_init(ResultsModel *m) {
     m->items = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, weak_ref_free);
+    m->pending = g_hash_table_new(g_direct_hash, g_direct_equal);
     m->selected = gtk_bitset_new_empty();
 }
 void
 results_model_reset(ResultsModel *m, FsearchDatabaseIndexStore *store, guint count, gint generation) {
+    g_clear_handle_id(&m->retry_id, g_source_remove);
+    g_hash_table_remove_all(m->pending);
     guint old = m->count;
     gtk_bitset_unref(m->selected);
     m->selected = gtk_bitset_new_empty();
@@ -182,6 +284,59 @@ results_model_reset(ResultsModel *m, FsearchDatabaseIndexStore *store, guint cou
     if (old != count) g_object_notify_by_pspec(G_OBJECT(m), results_properties[PROP_N_ITEMS]);
 }
 
+
+/* A monitored view changes in place. Items represent positions in that view,
+ * not permanent file identities. Keep the realised positions and replace their
+ * display data; emitting a full remove/add would make GtkColumnView search
+ * every position for the old objects. Selection is invalidated as before. */
+void
+results_model_refresh(ResultsModel *m, guint count, gint generation) {
+    guint old = m->count;
+    guint common = MIN(old, count);
+    g_autoptr(GtkBitset) previous = m->selected;
+    m->selected = gtk_bitset_new_empty();
+    g_clear_handle_id(&m->retry_id, g_source_remove);
+    g_hash_table_remove_all(m->pending);
+    m->count = count;
+    m->generation = generation;
+
+    g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_object_unref);
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, m->items);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        g_autoptr(GObject) object = g_weak_ref_get(value);
+        guint position = GPOINTER_TO_UINT(key);
+        if (!object || position >= count) {
+            g_hash_table_iter_remove(&iter);
+            continue;
+        }
+        FsearchResultItem *item = FSEARCH_RESULT_ITEM(object);
+        g_clear_pointer(&item->row, row_free);
+        if (!load_item(m, item, position)) {
+            g_hash_table_add(m->pending, key);
+        }
+        g_ptr_array_add(items, g_steal_pointer(&object));
+    }
+
+    if (g_hash_table_size(m->pending)) {
+        m->retry_id = g_timeout_add(50, retry_items, m);
+    }
+    if (old != count) {
+        g_list_model_items_changed(G_LIST_MODEL(m), common, old - common, count - common);
+        g_object_notify_by_pspec(G_OBJECT(m), results_properties[PROP_N_ITEMS]);
+    }
+    if (common && !gtk_bitset_is_empty(previous)) {
+        guint first = gtk_bitset_get_minimum(previous);
+        guint last = MIN(gtk_bitset_get_maximum(previous), common - 1);
+        if (first <= last) {
+            gtk_selection_model_selection_changed(GTK_SELECTION_MODEL(m), first, last - first + 1);
+        }
+    }
+    for (guint i = 0; i < items->len; i++) {
+        g_signal_emit(g_ptr_array_index(items, i), item_ready_signal, 0);
+    }
+}
 
 ResultsModel *
 results_model_new(guint view_id, gint *live_generation) {
@@ -199,4 +354,14 @@ results_model_get_requests(ResultsModel *model) {
 guint64
 results_model_get_materialized(ResultsModel *model) {
     return model->materialized;
+}
+
+guint64
+fsearch_result_model_count_selected_folders(const GtkBitset *selected, guint files, guint folders, FsearchSortDirection direction) {
+    if (!folders) {
+        return 0;
+    }
+    /* The core reverses the entire result order for descending sorts. */
+    guint first = direction == FSEARCH_SORT_DIRECTION_DESCENDING ? files : 0;
+    return gtk_bitset_get_size_in_range(selected, first, first + folders - 1);
 }
