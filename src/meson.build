@@ -1,15 +1,3 @@
-resources = gnome.compile_resources('ui_resources',
-    'gresource.xml',
-    source_dir: '.',
-    c_name: 'fsearch_ui',
-)
-
-resources += gnome.compile_resources('icon_resources',
-    join_paths(meson.source_root(), 'data', 'gresource.xml'),
-    source_dir: join_paths(meson.source_root(), 'data'),
-    c_name: 'fsearch_icons',
-)
-
 libfsearch_core_sources = [
     'fsearch_array.c',
     'fsearch_config.c',
@@ -50,24 +38,6 @@ libfsearch_core_sources = [
     'fsearch_utf.c',
 ]
 
-libfsearch_ui_sources = [
-    resources,
-    'fsearch.c',
-    'fsearch_clipboard.c',
-    'fsearch_database_preferences_widget.c',
-    'fsearch_filter_editor.c',
-    'fsearch_filter_preferences_widget.c',
-    'fsearch_list_view.c',
-    'fsearch_listview_popup.c',
-    'fsearch_preferences_dialog.c',
-    'fsearch_preview.c',
-    'fsearch_result_view.c',
-    'fsearch_statusbar.c',
-    'fsearch_ui_utils.c',
-    'fsearch_window.c',
-    'fsearch_window_actions.c',
-]
-
 if have_inotify
     libfsearch_core_sources += 'fsearch_folder_monitor_inotify.c'
 endif
@@ -82,10 +52,6 @@ fsearch_core_deps = [
     dependency('pango', version: '>= 1.0'),
     dependency('libpcre2-8', version: '>= 10.21'),
     dependency('icu-uc', version: '>= 4.4'),
-]
-
-fsearch_deps = fsearch_core_deps + [
-    dependency('gtk+-3.0', version: '>= 3.24'),
 ]
 
 fsearch_enums_headers = [
@@ -115,27 +81,24 @@ libfsearch_core_dep = declare_dependency(
     dependencies: fsearch_core_deps,
 )
 
-libfsearch = static_library(
-    'fsearch',
-    libfsearch_ui_sources,
-    dependencies: fsearch_deps + [libfsearch_core_dep],
-    include_directories: fsearch_include_dirs,
-)
 
-libfsearch_dep = declare_dependency(
-    link_with: libfsearch,
-    include_directories: [
-        fsearch_include_dirs,
-        libfsearch_include_dirs
-    ],
-    dependencies: fsearch_deps + [libfsearch_core_dep],
-    sources: resources
+fsearch_gtk4_sources = files(
+    'fsearch_gtk4.c',
+    'fsearch_gtk4_clipboard.c',
+    'fsearch_gtk4_database.c',
+    'fsearch_gtk4_result_model.c',
 )
-
-fsearch = executable('fsearch', 'main.c',
-    include_directories: fsearch_include_dirs,
-    dependencies: libfsearch_dep,
-    install: true,
-)
+fsearch_gtk4_deps = [
+    libfsearch_core_dep,
+    dependency('gtk4', version: '>= 4.24'),
+    dependency('libadwaita-1', version: '>= 1.10'),
+]
+fsearch = executable('fsearch', fsearch_gtk4_sources,
+    dependencies: fsearch_gtk4_deps, install: false)
+fsearch_gtk4_tests = executable('test_fsearch_gtk4', fsearch_gtk4_sources,
+    dependencies: fsearch_gtk4_deps,
+    c_args: ['-DFSEARCH_GTK4_ENABLE_TESTS'], install: false)
+test('test_gtk4_frontend', fsearch_gtk4_tests,
+    args: ['--self-test'], env: ['G_DEBUG=fatal-criticals'], timeout: 180)
 
 subdir('tests')
