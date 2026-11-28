@@ -99,7 +99,7 @@ fsearch_deps = [
     dependency('libadwaita-1', version: '>= 1.10'),
 ]
 fsearch = executable('fsearch', fsearch_sources,
-    dependencies: fsearch_deps, install: false)
+    dependencies: fsearch_deps, install: true)
 fsearch_frontend_test = executable('test_frontend',
     files('tests/test_frontend.c') + fsearch_model_sources,
     dependencies: fsearch_deps, install: false)

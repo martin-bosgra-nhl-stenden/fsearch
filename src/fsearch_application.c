@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <config.h>
 #include <adwaita.h>
 #include <glib/gstdio.h>
 #include <glib/gi18n.h>
+#include <locale.h>
 #include <string.h>
 #include "fsearch_database_index_store.h"
 #include "fsearch_filter_manager.h"
@@ -1298,7 +1300,13 @@ static void activate(GtkApplication *app, gpointer data) {
 }
 
 int main(int argc, char **argv) {
-    g_set_application_name("FSearch");
+    setlocale(LC_ALL, "");
+    bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR);
+    bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8");
+    textdomain(GETTEXT_PACKAGE);
+
+    g_set_application_name(_("FSearch"));
+    g_set_prgname(APP_ID);
     AppState state = {0};
     g_autoptr(GError) settings_error = NULL;
     if (!load_settings(&state, &settings_error)) {
@@ -1307,7 +1315,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     state.cache = fsearch_database_job_cache_path(state.config);
-    AdwApplication *app = adw_application_new("io.github.cboxdoerfer.FSearch", G_APPLICATION_DEFAULT_FLAGS);
+    AdwApplication *app = adw_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activate), &state);
     int result = g_application_run(G_APPLICATION(app), argc, argv);
     if (state.poll_id) g_source_remove(state.poll_id);

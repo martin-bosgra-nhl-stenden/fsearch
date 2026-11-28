@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<interface>
+<interface domain="fsearch">
   <requires lib="gtk" version="4.24"/>
   <requires lib="Adw" version="1.10"/>
   <menu id="main_menu">
