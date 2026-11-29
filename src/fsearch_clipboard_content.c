@@ -46,7 +46,7 @@ fsearch_clipboard_content_free(FsearchClipboardContent *clipboard) {
 }
 
 /* Capture a consistent selection under the store lock. Keyboard copies only
- * need full paths; the context menu also needs the displayed path and name. */
+ * need full paths; the context menu also needs the displayed path, name and metadata. */
 static GBytes *
 collect_snapshot(ClipboardRequest *request,
                  gboolean include_details,
@@ -89,6 +89,10 @@ collect_snapshot(ClipboardRequest *request,
                 gsize name_len = db_entry_get_name_len(entry);
                 g_string_append_len(snapshot, name, name_len ? name_len : 1);
                 g_string_append_c(snapshot, '\0');
+                g_string_append_printf(snapshot, "%" G_GINT64_FORMAT, (gint64)db_entry_get_size(entry));
+                g_string_append_c(snapshot, '\0');
+                g_string_append_printf(snapshot, "%" G_GINT64_FORMAT, (gint64)db_entry_get_mtime(entry));
+                g_string_append_c(snapshot, '\0');
             }
         }
     }
@@ -110,15 +114,16 @@ serialize_snapshot(GBytes *snapshot,
     gsize length;
     const char *cursor = g_bytes_get_data(snapshot, &length);
     guint64 count = 0;
-    guint fields_per_entry = include_details ? 3 : 1;
+    guint fields_per_entry = include_details ? 5 : 1;
     guint field = format == FSEARCH_CLIPBOARD_PATH ? 1 : format == FSEARCH_CLIPBOARD_NAME ? 2 : 0;
     g_assert(field < fields_per_entry);
+    g_assert(format != FSEARCH_CLIPBOARD_ALL || include_details);
 
     while (length) {
         if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
             return NULL;
         }
-        const char *fields[3];
+        const char *fields[5];
         for (guint i = 0; i < fields_per_entry; i++) {
             const char *end = memchr(cursor, '\0', length);
             if (!end) {
@@ -140,11 +145,22 @@ serialize_snapshot(GBytes *snapshot,
             g_string_append(copied, uri);
         }
         else {
-            g_autofree char *display = g_filename_display_name(fields[field]);
             if (count) {
                 g_string_append_c(text, '\n');
             }
-            g_string_append(text, display);
+            if (format == FSEARCH_CLIPBOARD_ALL) {
+                g_autofree char *name = g_filename_display_name(fields[2]);
+                g_autofree char *path = g_filename_display_name(fields[1]);
+                gint64 bytes = g_ascii_strtoll(fields[3], NULL, 10);
+                g_autofree char *size = (bytes >= 0) ? g_format_size((guint64)bytes) : g_strdup("—");
+                g_autoptr(GDateTime) dt = g_date_time_new_from_unix_local(g_ascii_strtoll(fields[4], NULL, 10));
+                g_autofree char *modified = dt ? g_date_time_format(dt, "%Y-%m-%d, %H:%M") : g_strdup("—");
+                g_string_append_printf(text, "%s\t%s\t%s\t%s", name, path, size, modified);
+            }
+            else {
+                g_autofree char *display = g_filename_display_name(fields[field]);
+                g_string_append(text, display);
+            }
         }
         count++;
     }

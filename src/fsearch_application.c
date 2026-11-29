@@ -865,7 +865,7 @@ context_snapshot_ready(GObject *source, GAsyncResult *result, gpointer data) {
     }
     else if (snapshot && s->context_open && !s->pending_index && !s->pending_search) {
         s->context_snapshot = g_steal_pointer(&snapshot);
-        const char *names[] = {"open", "folder", "copy", "copy-name", "copy-path", "copy-full-path"};
+        const char *names[] = {"open", "folder", "copy", "copy-name", "copy-path", "copy-full-path", "copy-all"};
         for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
             GAction *action = g_action_map_lookup_action(G_ACTION_MAP(s->context_actions), names[i]);
             g_simple_action_set_enabled(G_SIMPLE_ACTION(action), i >= 2 || s->context_count == 1);
@@ -1018,6 +1018,9 @@ context_action(GSimpleAction *action, GVariant *parameter, gpointer data) {
     }
     else if (g_str_equal(name, "copy-path")) {
         format = FSEARCH_CLIPBOARD_PATH;
+    }
+    else if (g_str_equal(name, "copy-all")) {
+        format = FSEARCH_CLIPBOARD_ALL;
     }
     s->clipboard_cancel = g_cancellable_new();
     g_application_hold(G_APPLICATION(s->app));
@@ -1292,6 +1295,7 @@ static void activate(GtkApplication *app, gpointer data) {
         {.name = "copy-name", .activate = context_action},
         {.name = "copy-path", .activate = context_action},
         {.name = "copy-full-path", .activate = context_action},
+        {.name = "copy-all", .activate = context_action},
     };
     s->context_actions = g_simple_action_group_new();
     g_action_map_add_action_entries(G_ACTION_MAP(s->context_actions), context_entries,

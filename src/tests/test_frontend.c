@@ -446,6 +446,9 @@ test_index_and_clipboard(void) {
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_FULL_PATH, full_paths);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_PATH, parents);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_NAME, "needle-1204.txt\nneedle-0000.txt");
+    g_autofree char *all = g_strdup_printf("%s\t%s\t%s\t%s\n%s\t%s\t%s\t%s",
+        a->name, a->path, a->size, a->modified, b->name, b->path, b->size, b->modified);
+    test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_ALL, all);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_FILES, uris);
     g_autoptr(GObject) invalid = g_list_model_get_item(G_LIST_MODEL(model), 2);
     g_assert_nonnull(invalid); g_assert_null(fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(invalid)));

@@ -104,6 +104,10 @@
           <attribute name="action">result.copy-full-path</attribute>
           <attribute name="accel">&lt;Control&gt;&lt;Shift&gt;c</attribute>
         </item>
+        <item>
+          <attribute name="label" translatable="yes">All (Name + Path + Size + Modification Date/Time)</attribute>
+          <attribute name="action">result.copy-all</attribute>
+        </item>
       </submenu>
     </section>
   </menu>

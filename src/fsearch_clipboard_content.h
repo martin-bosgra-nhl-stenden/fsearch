@@ -26,10 +26,11 @@ typedef enum {
     FSEARCH_CLIPBOARD_FULL_PATH,
     FSEARCH_CLIPBOARD_PATH,
     FSEARCH_CLIPBOARD_NAME,
+    FSEARCH_CLIPBOARD_ALL,
 } FsearchClipboardFormat;
 
 /* Capture the selected entries before enabling menu actions. The returned bytes
- * own the paths and names, not pointers into the mutable search view. */
+ * own the paths, names and metadata, not pointers into the mutable search view. */
 void fsearch_clipboard_content_snapshot_async(FsearchDatabaseIndexStore *store,
                                          guint view_id,
                                          const GtkBitset *selection,
