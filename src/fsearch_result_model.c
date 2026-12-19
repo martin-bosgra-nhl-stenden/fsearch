@@ -2,6 +2,8 @@
 #define G_LOG_DOMAIN "fsearch-result-model"
 #include <glib/gi18n.h>
 #include "fsearch_result_model.h"
+#include "fsearch_database_search_view.h"
+#include "fsearch_database_entry.h"
 
 static void row_free(gpointer p) {
     Row *r = p;
@@ -22,6 +24,7 @@ static Row *row_from_info(FsearchDatabaseEntryInfo *e) {
     row->name = g_filename_display_name(name ? name->str : "");
     row->path = g_filename_display_name(path ? path->str : "");
     gboolean folder = fsearch_database_entry_info_get_entry_type(e) == DATABASE_ENTRY_TYPE_FOLDER;
+    row->folder = folder;
     GString *ext = fsearch_database_entry_info_get_extension(e);
     row->extension = !folder && ext ? g_filename_display_name(ext->str) : g_strdup("");
     GHashTable *highlights = fsearch_database_entry_info_get_highlights(e);
@@ -60,6 +63,19 @@ static Row *row_from_info(FsearchDatabaseEntryInfo *e) {
     row->modified = dt ? g_date_time_format(dt, "%Y-%m-%d, %H:%M") : g_strdup("—");
     row->modified_detail = dt ? g_date_time_format(dt, "%x %X %Z") : g_strdup("—");
     return row;
+}
+
+/* The query, locale and column configuration stay fixed during a live refresh.
+ * Everything rendered by row_from_info is derived from these raw fields. */
+static gboolean
+row_matches_info(const Row *row, FsearchDatabaseEntryInfo *info) {
+    if (!row || !info) return FALSE;
+    GString *path = fsearch_database_entry_info_get_path_full(info);
+    return path && g_str_equal(row->full, path->str)
+        && row->bytes == fsearch_database_entry_info_get_size(info)
+        && row->mtime == fsearch_database_entry_info_get_mtime(info)
+        && row->folder ==
+            (fsearch_database_entry_info_get_entry_type(info) == DATABASE_ENTRY_TYPE_FOLDER);
 }
 
 struct _FsearchResultItem {
@@ -102,6 +118,7 @@ struct _ResultsModel {
     guint count, view_id;
     guint64 requests, materialized;
     GtkBitset *selected;
+    gboolean selection_synced;
     gint generation;
     gint *live_generation; /* AppState outlives the model and every store. */
     GHashTable *items;
@@ -124,6 +141,15 @@ static gboolean remove_dead(gpointer key, gpointer value, gpointer data) {
 }
 static GType results_item_type(GListModel *model) { (void)model; return fsearch_result_item_get_type(); }
 static guint results_count(GListModel *model) { return ((ResultsModel *)model)->count; }
+static FsearchDatabaseEntryInfo *
+get_item_info(ResultsModel *m, guint pos) {
+    return fsearch_database_index_store_get_entry_info(m->store, pos, m->view_id,
+        FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH_FULL | FSEARCH_DATABASE_ENTRY_INFO_FLAG_NAME |
+        FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH | FSEARCH_DATABASE_ENTRY_INFO_FLAG_SIZE |
+        FSEARCH_DATABASE_ENTRY_INFO_FLAG_MODIFICATION_TIME | FSEARCH_DATABASE_ENTRY_INFO_FLAG_EXTENSION |
+        FSEARCH_DATABASE_ENTRY_INFO_FLAG_HIGHLIGHTS);
+}
+
 /* A failed trylock is not a missing entry. Keep the item and complete it
  * when the index becomes available. Never wait for the index on the GTK thread. */
 static gboolean
@@ -136,11 +162,7 @@ load_item(ResultsModel *m, FsearchResultItem *item, guint pos) {
     }
     g_autoptr(FsearchDatabaseEntryInfo) info = NULL;
     if (m->generation == g_atomic_int_get(m->live_generation)) {
-        info = fsearch_database_index_store_get_entry_info(m->store, pos, m->view_id,
-            FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH_FULL | FSEARCH_DATABASE_ENTRY_INFO_FLAG_NAME |
-            FSEARCH_DATABASE_ENTRY_INFO_FLAG_PATH | FSEARCH_DATABASE_ENTRY_INFO_FLAG_SIZE |
-            FSEARCH_DATABASE_ENTRY_INFO_FLAG_MODIFICATION_TIME | FSEARCH_DATABASE_ENTRY_INFO_FLAG_EXTENSION |
-            FSEARCH_DATABASE_ENTRY_INFO_FLAG_HIGHLIGHTS);
+        info = get_item_info(m, pos);
     }
     fsearch_database_index_store_unlock(m->store);
     g_assert_null(item->row);
@@ -216,8 +238,8 @@ results_item(GListModel *model, guint pos) {
 static void results_model_iface_init(GListModelInterface *iface) {
     iface->get_item_type = results_item_type; iface->get_n_items = results_count; iface->get_item = results_item;
 }
-/* The index is replaced as a unit. Selection belongs to that result set, not
- * to row objects. GtkMultiSelection retains one object per selected item. */
+/* Selection uses a compact bitset of displayed positions rather than
+ * retaining one GTK object per selected file. */
 static gboolean
 results_is_selected(GtkSelectionModel *model, guint position) {
     ResultsModel *m = (ResultsModel *)model;
@@ -230,6 +252,75 @@ results_get_selection(GtkSelectionModel *model, guint position, guint n_items) {
      * bitsets are immutable: updates replace the bitset instead of editing it. */
     return gtk_bitset_ref(((ResultsModel *)model)->selected);
 }
+/* Mirror the GTK bitset in the core's existing identity-based selection.
+ * The core removes deleted entries from that selection before freeing them.
+ * The GTK bitset remains compact and no row objects are created for selection. */
+typedef struct {
+    FsearchDatabaseSearchView *view;
+    const GtkBitset *changed;
+} SelectionUpdate;
+
+static bool
+toggle_changed_entry(FsearchDatabaseEntry *entry, uint32_t position, gpointer data) {
+    SelectionUpdate *update = data;
+    if (gtk_bitset_contains(update->changed, position)) {
+        fsearch_database_search_view_toggle_entry(update->view, entry);
+    }
+    return true;
+}
+
+static void
+sync_selection_locked(ResultsModel *m, FsearchDatabaseSearchView *view, const GtkBitset *previous) {
+    if (!view) return;
+    if (gtk_bitset_is_empty(m->selected)) {
+        fsearch_database_search_view_clear_selection(view);
+    }
+    else if (gtk_bitset_get_size(m->selected) == m->count
+             && m->generation == g_atomic_int_get(m->live_generation)) {
+        fsearch_database_search_view_select_all(view);
+    }
+    else {
+        g_autoptr(GtkBitset) changed = gtk_bitset_copy(m->selected);
+        if (previous) {
+            gtk_bitset_difference(changed, previous);
+        }
+        else {
+            fsearch_database_search_view_clear_selection(view);
+        }
+        if (gtk_bitset_get_size(changed) > 1024 && gtk_bitset_get_size(changed) >= m->count / 64) {
+            SelectionUpdate update = {view, changed};
+            fsearch_database_search_view_foreach_entry(view, toggle_changed_entry, &update);
+        }
+        else {
+            GtkBitsetIter iter;
+            guint pos;
+            for (gboolean more = gtk_bitset_iter_init_first(&iter, changed, &pos);
+                 more; more = gtk_bitset_iter_next(&iter, &pos)) {
+                FsearchDatabaseEntry *entry = fsearch_database_search_view_get_entry_for_idx(view, pos);
+                if (entry) fsearch_database_search_view_toggle_entry(view, entry);
+            }
+        }
+    }
+    m->selection_synced = TRUE;
+}
+
+static void
+try_sync_selection(ResultsModel *m, const GtkBitset *previous) {
+    gboolean was_synced = m->selection_synced;
+    m->selection_synced = FALSE;
+    if (!m->store || !fsearch_database_index_store_trylock(m->store)) return;
+    if (m->generation == g_atomic_int_get(m->live_generation)) {
+        FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(m->store, m->view_id);
+        sync_selection_locked(m, view, was_synced ? previous : NULL);
+    }
+    fsearch_database_index_store_unlock(m->store);
+}
+
+void
+results_model_sync_selection(ResultsModel *m) {
+    if (!m->selection_synced) try_sync_selection(m, NULL);
+}
+
 static gboolean
 results_set_selection(GtkSelectionModel *model, GtkBitset *selected, GtkBitset *mask) {
     ResultsModel *m = (ResultsModel *)model;
@@ -245,8 +336,9 @@ results_set_selection(GtkSelectionModel *model, GtkBitset *selected, GtkBitset *
     if (gtk_bitset_is_empty(changed)) return TRUE;
     guint first = gtk_bitset_get_minimum(changed);
     guint last = gtk_bitset_get_maximum(changed);
-    gtk_bitset_unref(m->selected);
+    g_autoptr(GtkBitset) previous = m->selected;
     m->selected = g_steal_pointer(&next);
+    try_sync_selection(m, previous);
     gtk_selection_model_selection_changed(model, first, last - first + 1);
     return TRUE;
 }
@@ -299,6 +391,7 @@ results_model_reset(ResultsModel *m, FsearchDatabaseIndexStore *store, guint cou
     guint old = m->count;
     gtk_bitset_unref(m->selected);
     m->selected = gtk_bitset_new_empty();
+    m->selection_synced = FALSE;
     if (store) fsearch_database_index_store_ref(store);
     g_clear_pointer(&m->store, fsearch_database_index_store_unref);
     m->store = store; m->count = count; m->generation = generation;
@@ -308,22 +401,105 @@ results_model_reset(ResultsModel *m, FsearchDatabaseIndexStore *store, guint cou
 }
 
 
-/* A monitored view changes in place. Items represent positions in that view,
- * not permanent file identities. Keep the realised positions and replace their
- * display data; emitting a full remove/add would make GtkColumnView search
- * every position for the old objects. Selection is invalidated as before. */
-void
-results_model_refresh(ResultsModel *m, guint count, gint generation) {
-    guint old = m->count;
-    guint common = MIN(old, count);
-    g_autoptr(GtkBitset) previous = m->selected;
-    m->selected = gtk_bitset_new_empty();
-    g_clear_handle_id(&m->retry_id, g_source_remove);
-    g_hash_table_remove_all(m->pending);
-    m->count = count;
-    m->generation = generation;
+typedef struct {
+    FsearchDatabaseSearchView *view;
+    GtkBitset *positions;
+} SelectionPositions;
 
-    g_autoptr(GPtrArray) items = g_ptr_array_new_with_free_func(g_object_unref);
+static void
+add_selected_position(gpointer key, gpointer value, gpointer data) {
+    (void)value;
+    SelectionPositions *result = data;
+    guint pos;
+    if (fsearch_database_search_view_get_entry_index(result->view, key, &pos)) {
+        gtk_bitset_add(result->positions, pos);
+    }
+}
+
+static bool
+add_selected_entry(FsearchDatabaseEntry *entry, uint32_t pos, gpointer data) {
+    SelectionPositions *result = data;
+    if (fsearch_database_search_view_is_selected(result->view, entry)) {
+        gtk_bitset_add(result->positions, pos);
+    }
+    return true;
+}
+
+/* A click may arrive while the index mutex is busy. If it couldn't be mirrored
+ * before the generation changed, only recover positions whose visible path
+ * can be verified; never reinterpret an old bitset as a new set of files. */
+static gboolean
+verify_selection_locked(ResultsModel *m, FsearchDatabaseSearchView *view, guint count) {
+    GtkBitsetIter iter;
+    guint pos;
+    g_autoptr(GString) path = g_string_new(NULL);
+    for (gboolean more = gtk_bitset_iter_init_first(&iter, m->selected, &pos);
+         more; more = gtk_bitset_iter_next(&iter, &pos)) {
+        GWeakRef *ref = g_hash_table_lookup(m->items, GUINT_TO_POINTER(pos));
+        g_autoptr(GObject) object = ref ? g_weak_ref_get(ref) : NULL;
+        const Row *row = object ? fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(object)) : NULL;
+        FsearchDatabaseEntry *entry = pos < count ? fsearch_database_search_view_get_entry_for_idx(view, pos) : NULL;
+        if (!row || !entry) return FALSE;
+        g_string_truncate(path, 0);
+        db_entry_append_full_path(entry, path);
+        if (!g_str_equal(path->str, row->full)) return FALSE;
+    }
+    return TRUE;
+}
+
+typedef struct {
+    GObject *object;
+    FsearchDatabaseEntryInfo *info;
+} PendingRow;
+
+static void
+pending_row_free(gpointer data) {
+    PendingRow *row = data;
+    g_object_unref(row->object);
+    if (row->info) fsearch_database_entry_info_unref(row->info);
+    g_free(row);
+}
+
+/* Read one coherent generation with a single trylock. If the index is busy,
+ * leave the old visible rows alone and let the next monitor tick try again. */
+gboolean
+results_model_refresh(ResultsModel *m, guint count, gint generation) {
+    if (!m->store || !fsearch_database_index_store_trylock(m->store)) return FALSE;
+    if (generation != g_atomic_int_get(m->live_generation)) {
+        fsearch_database_index_store_unlock(m->store);
+        return FALSE;
+    }
+    FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(m->store, m->view_id);
+    if (!view) {
+        fsearch_database_index_store_unlock(m->store);
+        return FALSE;
+    }
+    g_autoptr(GtkBitset) next = gtk_bitset_new_empty();
+    if (!m->selection_synced) {
+        if (m->generation == generation || verify_selection_locked(m, view, count)) {
+            sync_selection_locked(m, view, NULL);
+        }
+        else {
+            fsearch_database_search_view_clear_selection(view);
+            m->selection_synced = TRUE;
+        }
+    }
+    g_autoptr(FsearchDatabaseSearchInfo) info = fsearch_database_search_view_get_info(view);
+    guint n_selected = fsearch_database_search_info_get_num_entries_selected(info);
+    SelectionPositions positions = {view, next};
+    if (count && n_selected == count && count == fsearch_database_search_info_get_num_entries(info)) {
+        gtk_bitset_add_range(next, 0, count);
+    }
+    else if (n_selected > 1024 && n_selected >= count / 64) {
+        fsearch_database_search_view_foreach_entry(view, add_selected_entry, &positions);
+    }
+    else if (n_selected) {
+        fsearch_database_search_view_selection_foreach(view, add_selected_position, &positions);
+    }
+    g_autoptr(GtkBitset) valid = gtk_bitset_new_range(0, count);
+    gtk_bitset_intersect(next, valid);
+
+    g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(pending_row_free);
     GHashTableIter iter;
     gpointer key, value;
     g_hash_table_iter_init(&iter, m->items);
@@ -334,31 +510,47 @@ results_model_refresh(ResultsModel *m, guint count, gint generation) {
             g_hash_table_iter_remove(&iter);
             continue;
         }
-        FsearchResultItem *item = FSEARCH_RESULT_ITEM(object);
-        g_clear_pointer(&item->row, row_free);
-        if (!load_item(m, item, position)) {
-            g_hash_table_add(m->pending, key);
-        }
-        g_ptr_array_add(items, g_steal_pointer(&object));
+        PendingRow *row = g_new0(PendingRow, 1);
+        row->object = g_steal_pointer(&object);
+        row->info = get_item_info(m, position);
+        g_ptr_array_add(rows, row);
     }
+    fsearch_database_index_store_unlock(m->store);
 
-    if (g_hash_table_size(m->pending)) {
-        m->retry_id = g_timeout_add(50, retry_items, m);
+    guint old = m->count, common = MIN(old, count);
+    g_autoptr(GtkBitset) changed = gtk_bitset_copy(m->selected);
+    gtk_bitset_difference(changed, next);
+    gtk_bitset_intersect(changed, valid);
+    gtk_bitset_unref(m->selected);
+    m->selected = g_steal_pointer(&next);
+    g_clear_handle_id(&m->retry_id, g_source_remove);
+    g_hash_table_remove_all(m->pending);
+    m->count = count;
+    m->generation = generation;
+
+    g_autoptr(GPtrArray) ready = g_ptr_array_new();
+    for (guint i = 0; i < rows->len; i++) {
+        PendingRow *row = g_ptr_array_index(rows, i);
+        FsearchResultItem *item = FSEARCH_RESULT_ITEM(row->object);
+        if (row_matches_info(item->row, row->info)) continue;
+        Row *replacement = row_from_info(row->info);
+        g_clear_pointer(&item->row, row_free);
+        item->row = replacement;
+        g_ptr_array_add(ready, item);
     }
     if (old != count) {
         g_list_model_items_changed(G_LIST_MODEL(m), common, old - common, count - common);
         g_object_notify_by_pspec(G_OBJECT(m), results_properties[PROP_N_ITEMS]);
     }
-    if (common && !gtk_bitset_is_empty(previous)) {
-        guint first = gtk_bitset_get_minimum(previous);
-        guint last = MIN(gtk_bitset_get_maximum(previous), common - 1);
-        if (first <= last) {
-            gtk_selection_model_selection_changed(GTK_SELECTION_MODEL(m), first, last - first + 1);
-        }
+    if (!gtk_bitset_is_empty(changed)) {
+        guint first = gtk_bitset_get_minimum(changed);
+        guint last = gtk_bitset_get_maximum(changed);
+        gtk_selection_model_selection_changed(GTK_SELECTION_MODEL(m), first, last - first + 1);
     }
-    for (guint i = 0; i < items->len; i++) {
-        g_signal_emit(g_ptr_array_index(items, i), item_ready_signal, 0);
+    for (guint i = 0; i < ready->len; i++) {
+        g_signal_emit(g_ptr_array_index(ready, i), item_ready_signal, 0);
     }
+    return TRUE;
 }
 
 void

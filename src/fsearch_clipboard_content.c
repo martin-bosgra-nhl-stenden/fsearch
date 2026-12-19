@@ -24,11 +24,13 @@ typedef struct {
     gint generation;
     gint *live_generation;
     gboolean files;
+    GBytes *snapshot;
 } ClipboardRequest;
 
 static void
 request_free(gpointer data) {
     ClipboardRequest *request = data;
+    g_clear_pointer(&request->snapshot, g_bytes_unref);
     gtk_bitset_unref(request->selection);
     fsearch_database_index_store_unref(request->store);
     g_free(request);
@@ -45,58 +47,97 @@ fsearch_clipboard_content_free(FsearchClipboardContent *clipboard) {
     g_free(clipboard);
 }
 
-/* Capture a consistent selection under the store lock. Keyboard copies only
- * need full paths; the context menu also needs the displayed path, name and metadata. */
+typedef struct {
+    const GtkBitset *selection;
+    GString *snapshot;
+    GString *path;
+    GCancellable *cancellable;
+    GError **error;
+    guint64 count;
+} SnapshotCollector;
+
+static bool
+append_snapshot_entry(FsearchDatabaseEntry *entry, uint32_t position, gpointer data) {
+    SnapshotCollector *collector = data;
+    if (!gtk_bitset_contains(collector->selection, position)) return true;
+    if (g_cancellable_set_error_if_cancelled(collector->cancellable, collector->error)) return false;
+    if (!entry) {
+        g_set_error_literal(collector->error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                            _("A selected item is no longer available."));
+        return false;
+    }
+    GString *snapshot = collector->snapshot;
+    db_entry_append_full_path(entry, snapshot);
+    g_string_append_c(snapshot, '\0');
+    if (collector->path) {
+        GString *path = collector->path;
+        g_string_truncate(path, 0);
+        db_entry_append_path(entry, path);
+        g_string_append_len(snapshot, path->str, path->len + 1);
+        const char *name = db_entry_get_name_raw_for_display(entry);
+        gsize name_len = db_entry_get_name_len(entry);
+        g_string_append_len(snapshot, name, name_len ? name_len : 1);
+        g_string_append_c(snapshot, '\0');
+        g_string_append_printf(snapshot, "%" G_GINT64_FORMAT, (gint64)db_entry_get_size(entry));
+        g_string_append_c(snapshot, '\0');
+        g_string_append_printf(snapshot, "%" G_GINT64_FORMAT, (gint64)db_entry_get_mtime(entry));
+        g_string_append_c(snapshot, '\0');
+    }
+    collector->count++;
+    return true;
+}
+
+/* Capture a consistent selection under the store lock. For large, dense
+ * selections walk the sorted chunks once instead of looking up each row
+ * from the beginning of the chunk array. */
 static GBytes *
-collect_snapshot(ClipboardRequest *request,
-                 gboolean include_details,
-                 GCancellable *cancellable,
-                 GError **error) {
-    g_autoptr(GString) snapshot = g_string_new(NULL);
-    g_autoptr(GString) path = include_details ? g_string_new(NULL) : NULL;
-    if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
+collect_snapshot_locked(ClipboardRequest *request, gboolean include_details,
+                        GCancellable *cancellable, GError **error) {
+    if (g_cancellable_set_error_if_cancelled(cancellable, error)) return NULL;
+    if (request->generation != g_atomic_int_get(request->live_generation)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY, _("The selection has changed."));
         return NULL;
     }
-
-    {
-        g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(request->store);
-        if (request->generation != g_atomic_int_get(request->live_generation)) {
-            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY, _("The selection has changed."));
-            return NULL;
-        }
-        FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(request->store,
-                                                                                       request->view_id);
+    g_autoptr(GString) snapshot = g_string_new(NULL);
+    g_autoptr(GString) path = include_details ? g_string_new(NULL) : NULL;
+    FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(request->store, request->view_id);
+    guint64 count = gtk_bitset_get_size(request->selection);
+    if (!view) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, _("A selected item is no longer available."));
+        return NULL;
+    }
+    g_autoptr(FsearchDatabaseSearchInfo) info = fsearch_database_search_view_get_info(view);
+    guint total = fsearch_database_search_info_get_num_entries(info);
+    if (count && gtk_bitset_get_maximum(request->selection) >= total) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, _("A selected item is no longer available."));
+        return NULL;
+    }
+    SnapshotCollector collector = {request->selection, snapshot, path, cancellable, error, 0};
+    if (count > 1024 && count >= total / 64) {
+        if (!fsearch_database_search_view_foreach_entry(view, append_snapshot_entry, &collector)) return NULL;
+    }
+    else {
         GtkBitsetIter iter;
         guint position;
         for (gboolean more = gtk_bitset_iter_init_first(&iter, request->selection, &position);
              more; more = gtk_bitset_iter_next(&iter, &position)) {
-            if (g_cancellable_set_error_if_cancelled(cancellable, error)) {
-                return NULL;
-            }
-            FsearchDatabaseEntry *entry = view ? fsearch_database_search_view_get_entry_for_idx(view, position) : NULL;
-            if (!entry) {
-                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                                    _("A selected item is no longer available."));
-                return NULL;
-            }
-            db_entry_append_full_path(entry, snapshot);
-            g_string_append_c(snapshot, '\0');
-            if (include_details) {
-                g_string_truncate(path, 0);
-                db_entry_append_path(entry, path);
-                g_string_append_len(snapshot, path->str, path->len + 1);
-                const char *name = db_entry_get_name_raw_for_display(entry);
-                gsize name_len = db_entry_get_name_len(entry);
-                g_string_append_len(snapshot, name, name_len ? name_len : 1);
-                g_string_append_c(snapshot, '\0');
-                g_string_append_printf(snapshot, "%" G_GINT64_FORMAT, (gint64)db_entry_get_size(entry));
-                g_string_append_c(snapshot, '\0');
-                g_string_append_printf(snapshot, "%" G_GINT64_FORMAT, (gint64)db_entry_get_mtime(entry));
-                g_string_append_c(snapshot, '\0');
-            }
+            FsearchDatabaseEntry *entry = fsearch_database_search_view_get_entry_for_idx(view, position);
+            if (!append_snapshot_entry(entry, position, &collector)) return NULL;
         }
     }
+    if (collector.count != count) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, _("A selected item is no longer available."));
+        return NULL;
+    }
     return g_string_free_to_bytes(g_steal_pointer(&snapshot));
+}
+
+static GBytes *
+collect_snapshot(ClipboardRequest *request, gboolean include_details,
+                 GCancellable *cancellable, GError **error) {
+    if (request->snapshot) return g_bytes_ref(request->snapshot);
+    g_autoptr(GMutexLocker) lock = fsearch_database_index_store_get_locker(request->store);
+    return collect_snapshot_locked(request, include_details, cancellable, error);
 }
 
 /* Encode after releasing the store lock, so live updates cannot invalidate
@@ -234,6 +275,18 @@ clipboard_request_async(FsearchDatabaseIndexStore *store,
     request->files = files;
     g_task_set_task_data(task, request, request_free);
     g_task_set_return_on_cancel(task, FALSE);
+    /* For ordinary single/multi-file copies, capture paths immediately if
+     * the mutex is free. A later monitor event cannot invalidate that copy.
+     * Never wait on the GTK thread; large collections stay on the worker. */
+    if (gtk_bitset_get_size(selection) <= 128 && fsearch_database_index_store_trylock(store)) {
+        g_autoptr(GError) error = NULL;
+        request->snapshot = collect_snapshot_locked(request, worker == snapshot_worker, cancellable, &error);
+        fsearch_database_index_store_unlock(store);
+        if (!request->snapshot) {
+            g_task_return_error(task, g_steal_pointer(&error));
+            return;
+        }
+    }
     g_task_run_in_thread(task, worker);
 }
 

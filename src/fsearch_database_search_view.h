@@ -59,6 +59,8 @@ fsearch_database_search_view_is_selected(FsearchDatabaseSearchView *view, Fsearc
 void
 fsearch_database_search_view_select_range(FsearchDatabaseSearchView *view, int32_t start_idx, int32_t end_idx);
 void
+fsearch_database_search_view_toggle_entry(FsearchDatabaseSearchView *view, FsearchDatabaseEntry *entry);
+void
 fsearch_database_search_view_toggle_range(FsearchDatabaseSearchView *view, int32_t start_idx, int32_t end_idx);
 void
 fsearch_database_search_view_select_all(FsearchDatabaseSearchView *view);
@@ -75,6 +77,14 @@ fsearch_database_search_view_get_info(FsearchDatabaseSearchView *view);
 
 FsearchDatabaseEntry *
 fsearch_database_search_view_get_entry_for_idx(FsearchDatabaseSearchView *view, uint32_t idx);
+
+/* Store lock required. No entry pointers may escape the lock. */
+bool
+fsearch_database_search_view_get_entry_index(FsearchDatabaseSearchView *view, FsearchDatabaseEntry *entry, uint32_t *position);
+
+typedef bool (*FsearchSearchViewEntryFunc)(FsearchDatabaseEntry *entry, uint32_t position, gpointer data);
+bool
+fsearch_database_search_view_foreach_entry(FsearchDatabaseSearchView *view, FsearchSearchViewEntryFunc func, gpointer data);
 
 FsearchQuery *
 fsearch_database_search_view_get_query(FsearchDatabaseSearchView *view);

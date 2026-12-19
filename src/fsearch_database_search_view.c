@@ -116,11 +116,52 @@ fsearch_database_search_view_get_entry_for_idx(FsearchDatabaseSearchView *view, 
 }
 
 bool
+fsearch_database_search_view_get_entry_index(FsearchDatabaseSearchView *view, FsearchDatabaseEntry *entry, uint32_t *position) {
+    uint32_t folders = search_view_get_num_folder_results(view);
+    uint32_t files = search_view_get_num_file_results(view);
+    bool folder = db_entry_get_type(entry) == DATABASE_ENTRY_TYPE_FOLDER;
+    uint32_t index;
+    if (!fsearch_database_chunked_array_get_index(folder ? view->folder_chunks : view->file_chunks, entry, &index))
+        return false;
+    *position = get_idx_for_sort_direction(index + (folder ? 0 : folders), files, folders, view->sort_direction);
+    return true;
+}
+
+/* Walk chunks directly rather than looking up every positional index separately.
+ * The callback receives display order, including for descending sorts. */
+bool
+fsearch_database_search_view_foreach_entry(FsearchDatabaseSearchView *view, FsearchSearchViewEntryFunc func, gpointer data) {
+    if (!view->folder_chunks || !view->file_chunks) return false;
+    bool reverse = view->sort_direction == FSEARCH_SORT_DIRECTION_DESCENDING;
+    FsearchDatabaseChunkedArray *arrays[] = {view->folder_chunks, view->file_chunks};
+    uint32_t position = 0;
+    for (uint32_t a = 0; a < 2; a++) {
+        g_autoptr(DynamicArray) chunks = fsearch_database_chunked_array_get_chunks(arrays[reverse ? 1 - a : a]);
+        uint32_t n_chunks = darray_get_num_items(chunks);
+        for (uint32_t c = 0; c < n_chunks; c++) {
+            DynamicArray *chunk = darray_get_item(chunks, reverse ? n_chunks - 1 - c : c);
+            uint32_t n_entries = darray_get_num_items(chunk);
+            for (uint32_t e = 0; e < n_entries; e++, position++) {
+                if (!func(darray_get_item(chunk, reverse ? n_entries - 1 - e : e), position, data))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool
 fsearch_database_search_view_is_selected(FsearchDatabaseSearchView *view, FsearchDatabaseEntry *entry) {
     if (db_entry_get_type(entry) == DATABASE_ENTRY_TYPE_FILE) {
         return fsearch_selection_is_selected(view->file_selection, entry);
     }
     return fsearch_selection_is_selected(view->folder_selection, entry);
+}
+
+void
+fsearch_database_search_view_toggle_entry(FsearchDatabaseSearchView *view, FsearchDatabaseEntry *entry) {
+    fsearch_selection_select_toggle(db_entry_get_type(entry) == DATABASE_ENTRY_TYPE_FILE
+        ? view->file_selection : view->folder_selection, entry);
 }
 
 void
@@ -135,13 +176,7 @@ fsearch_database_search_view_toggle_range(FsearchDatabaseSearchView *view, int32
         if (!entry) {
             continue;
         }
-        FsearchDatabaseEntryType type = db_entry_get_type(entry);
-        if (type == DATABASE_ENTRY_TYPE_FILE) {
-            fsearch_selection_select_toggle(view->file_selection, entry);
-        }
-        else {
-            fsearch_selection_select_toggle(view->folder_selection, entry);
-        }
+        fsearch_database_search_view_toggle_entry(view, entry);
     }
 }
 
@@ -262,7 +297,8 @@ static void
 remove_results(DynamicArray *entries_to_remove,
                FsearchDatabaseChunkedArray *chunks_to_remove_from,
                GHashTable *selection_to_remove_from,
-               bool marked) {
+               bool marked,
+               bool metadata_update) {
     if (!entries_to_remove) {
         return;
     }
@@ -275,7 +311,7 @@ remove_results(DynamicArray *entries_to_remove,
         for (uint32_t i = 0; i < num_entries; ++i) {
             FsearchDatabaseEntry *entry = darray_get_item(entries_to_remove, i);
             fsearch_database_chunked_array_steal(chunks_to_remove_from, entry);
-            fsearch_selection_unselect(selection_to_remove_from, entry);
+            if (!metadata_update) fsearch_selection_unselect(selection_to_remove_from, entry);
         }
     }
     else {
@@ -316,6 +352,9 @@ fsearch_database_search_view_add(FsearchDatabaseSearchView *view,
                 if (fsearch_query_match(view->query, match_data)) {
                     darray_add_item(matching_files, entry);
                 }
+                else {
+                    fsearch_selection_unselect(view->file_selection, entry);
+                }
             }
         }
     }
@@ -329,6 +368,9 @@ fsearch_database_search_view_add(FsearchDatabaseSearchView *view,
                 fsearch_query_match_data_set_entry(match_data, entry);
                 if (fsearch_query_match(view->query, match_data)) {
                     darray_add_item(matching_folders, entry);
+                }
+                else {
+                    fsearch_selection_unselect(view->folder_selection, entry);
                 }
             }
         }
@@ -357,8 +399,13 @@ fsearch_database_search_view_remove(FsearchDatabaseSearchView *view,
     if (!fsearch_database_sort_order_chain_is_affected(&view->chain, affected_sort_orders)) {
         return;
     }
-    remove_results(files, view->file_chunks, view->file_selection, marked);
-    remove_results(folders, view->folder_chunks, view->folder_selection, marked);
+    /* Size/mtime changes temporarily remove and reinsert the same entries
+     * under the store lock. Unlike deletions, keep their selection until
+     * reinsert confirms whether they still match the query. */
+    bool metadata_update = !marked && affected_sort_orders != DATABASE_INDEX_PROPERTY_FLAG_NONE
+        && !(affected_sort_orders & ~(DATABASE_INDEX_PROPERTY_FLAG_SIZE | DATABASE_INDEX_PROPERTY_FLAG_MODIFICATION_TIME));
+    remove_results(files, view->file_chunks, view->file_selection, marked, metadata_update);
+    remove_results(folders, view->folder_chunks, view->folder_selection, marked, metadata_update);
 }
 
 // Getters

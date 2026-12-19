@@ -10,6 +10,7 @@
 #include "fsearch_clipboard_content.h"
 #include "fsearch_database_job.h"
 #include "fsearch_result_model.h"
+#include "fsearch_database_search_view.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilterManager, fsearch_filter_manager_unref)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilter, fsearch_filter_unref)
@@ -315,7 +316,7 @@ on_result_item_ready(FsearchResultItem *item, gpointer data) {
 
 static void
 test_index_and_clipboard(void) {
-    enum { COUNT = 1205 };
+    enum { COUNT = 4105 };
     FsearchDatabaseJobEvents events = {0};
     g_autoptr(GError) error = NULL;
     g_autofree char *tmp = g_dir_make_tmp("fsearch-test-XXXXXX", &error);
@@ -371,7 +372,7 @@ test_index_and_clipboard(void) {
     const Row *b = fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(last));
     g_assert_nonnull(a); g_assert_nonnull(b);
     g_assert_cmpint(a->bytes, ==, COUNT); g_assert_cmpint(b->bytes, ==, 1);
-    g_assert_cmpstr(a->name, ==, "needle-1204.txt"); g_assert_cmpint(a->mtime, >, 0);
+    g_assert_cmpstr(a->name, ==, "needle-4104.txt"); g_assert_cmpint(a->mtime, >, 0);
     g_assert_cmpint(b->mtime, ==, 0);
     g_assert_cmpstr(b->modified, !=, "—");
     g_assert_cmpstr(a->extension, ==, "txt");
@@ -380,12 +381,29 @@ test_index_and_clipboard(void) {
     gtk_selection_model_select_item(GTK_SELECTION_MODEL(model), 0, TRUE);
     results_model_notify_items(model);
     g_assert_true(gtk_selection_model_is_selected(GTK_SELECTION_MODEL(model), 0));
+    guint unchanged_notifications = 0;
+    g_signal_connect(first, "ready", G_CALLBACK(on_result_item_ready), &unchanged_notifications);
+    /* A monitor event that doesn't change the displayed row or selection
+     * must not emit a repaint or invalidate the selection. */
+    g_atomic_int_inc(&events.generation);
+    g_assert_true(results_model_refresh(model, COUNT, events.generation));
+    g_assert_true(a == fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(first)));
+    g_assert_cmpuint(unchanged_notifications, ==, 0);
+    g_assert_true(gtk_selection_model_is_selected(GTK_SELECTION_MODEL(model), 0));
     gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(model));
     g_autoptr(GAsyncQueue) locked = g_async_queue_new();
     g_autoptr(GAsyncQueue) release = g_async_queue_new();
     ModelLockTest lock_test = {store, locked, release};
     GThread *thread = g_thread_new("index-lock", hold_index_lock, &lock_test);
     g_async_queue_pop(locked);
+    g_atomic_int_inc(&events.generation);
+    g_assert_false(results_model_refresh(model, COUNT, events.generation));
+    g_assert_true(a == fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(first)));
+    g_assert_cmpuint(unchanged_notifications, ==, 0);
+    /* Restore the synthetic generation so the existing deferred-load test
+     * can exercise lock contention without a real change to the view. */
+    g_atomic_int_add(&events.generation, -1);
+    g_signal_handlers_disconnect_by_func(first, on_result_item_ready, &unchanged_notifications);
     g_autoptr(GObject) deferred = g_list_model_get_item(G_LIST_MODEL(model), 1);
     g_assert_nonnull(deferred);
     g_assert_null(fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(deferred)));
@@ -401,11 +419,12 @@ test_index_and_clipboard(void) {
     }
     const Row *deferred_row = fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(deferred));
     g_assert_nonnull(deferred_row);
-    g_assert_cmpstr(deferred_row->name, ==, "needle-1203.txt");
+    g_assert_cmpstr(deferred_row->name, ==, "needle-4103.txt");
     g_autoptr(GObject) deferred_again = g_list_model_get_item(G_LIST_MODEL(model), 1);
     g_assert_true(deferred == deferred_again);
     g_assert_cmpuint(notifications, ==, 1);
     g_assert_true(gtk_selection_model_is_selected(GTK_SELECTION_MODEL(model), 1));
+    results_model_sync_selection(model);
     g_signal_handlers_disconnect_by_func(deferred, on_result_item_ready, &notifications);
     guint64 requests = results_model_get_requests(model);
     g_assert_true(gtk_selection_model_select_all(GTK_SELECTION_MODEL(model)));
@@ -420,6 +439,26 @@ test_index_and_clipboard(void) {
     gtk_bitset_add(menu_selection, COUNT - 1);
     g_autoptr(GBytes) menu_snapshot = test_snapshot(store, &events.generation, menu_selection);
     g_assert_cmpuint(results_model_get_requests(model), ==, requests);
+    /* Capture two files immediately, then advance the live generation
+     * before the worker completes: the clipboard must still be exact. */
+    g_autoptr(GMainLoop) copy_loop = g_main_loop_new(NULL, FALSE);
+    ClipboardTest immediate_copy = {.loop = copy_loop};
+    fsearch_clipboard_content_collect_async(store, VIEW_ID, menu_selection,
+        events.generation, &events.generation, TRUE, NULL, test_clipboard_ready, &immediate_copy);
+    g_atomic_int_inc(&events.generation);
+    g_main_loop_run(copy_loop);
+    g_assert_no_error(immediate_copy.error);
+    g_assert_nonnull(immediate_copy.clipboard);
+    g_assert_cmpuint(fsearch_clipboard_content_get_count(immediate_copy.clipboard), ==, 2);
+    g_autofree char *first_uri = g_filename_to_uri(a->full, NULL, NULL);
+    g_autofree char *last_uri = g_filename_to_uri(b->full, NULL, NULL);
+    g_autofree char *expected_uris = g_strconcat(first_uri, "\r\n", last_uri, "\r\n", NULL);
+    gsize uri_size;
+    const char *actual_uris = g_bytes_get_data((GBytes *)fsearch_clipboard_content_get_data(immediate_copy.clipboard, "text/uri-list"), &uri_size);
+    g_assert_cmpmem(actual_uris, uri_size, expected_uris, strlen(expected_uris));
+    fsearch_clipboard_content_free(immediate_copy.clipboard);
+    g_assert_true(results_model_refresh(model, COUNT, events.generation));
+    g_assert_true(gtk_selection_model_select_range(GTK_SELECTION_MODEL(model), 0, 2, TRUE));
     j = g_new0(Job, 1);
     j->store = fsearch_database_index_store_ref(store);
     j->term = g_strdup("needle-"); j->filter_index = 2; j->events = &events;
@@ -445,29 +484,62 @@ test_index_and_clipboard(void) {
     g_autofree char *uris = g_strconcat(uri_a, "\r\n", uri_b, "\r\n", NULL);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_FULL_PATH, full_paths);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_PATH, parents);
-    test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_NAME, "needle-1204.txt\nneedle-0000.txt");
+    test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_NAME, "needle-4104.txt\nneedle-0000.txt");
     g_autofree char *all = g_strdup_printf("%s\t%s\t%s\t%s\n%s\t%s\t%s\t%s",
         a->name, a->path, a->size, a->modified, b->name, b->path, b->size, b->modified);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_ALL, all);
     test_snapshot_copy(menu_snapshot, FSEARCH_CLIPBOARD_FILES, uris);
     g_autoptr(GObject) invalid = g_list_model_get_item(G_LIST_MODEL(model), 2);
     g_assert_nonnull(invalid); g_assert_null(fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(invalid)));
-    g_assert_cmpstr(a->name, ==, "needle-1204.txt");
+    g_assert_cmpstr(a->name, ==, "needle-4104.txt");
     /* The core now contains the ascending view. Refresh the existing position
      * objects and check that their data changes without a new row identity. */
-    g_assert_true(gtk_selection_model_select_all(GTK_SELECTION_MODEL(model)));
-    results_model_refresh(model, COUNT, events.generation);
+    g_assert_true(results_model_refresh(model, COUNT, events.generation));
     g_autoptr(GObject) refreshed = g_list_model_get_item(G_LIST_MODEL(model), 0);
     g_assert_true(refreshed == first);
     const Row *new_row = fsearch_result_item_get_row(FSEARCH_RESULT_ITEM(refreshed));
     g_assert_nonnull(new_row);
     g_assert_cmpstr(new_row->name, ==, "needle-0000.txt");
     g_autoptr(GtkBitset) remaining = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(model));
-    g_assert_true(gtk_bitset_is_empty(remaining));
-    results_model_refresh(model, COUNT - 1, events.generation);
+    g_assert_cmpuint(gtk_bitset_get_size(remaining), ==, 2);
+    g_assert_true(gtk_bitset_contains(remaining, COUNT - 1));
+    g_assert_true(gtk_bitset_contains(remaining, COUNT - 2));
+
+    /* Removing an unselected earlier result shifts the selected positions;
+     * putting it back must not add it to the selection. */
+    g_autoptr(DynamicArray) removed = darray_new(1);
+    fsearch_database_index_store_lock(store);
+    FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(store, VIEW_ID);
+    darray_add_item(removed, fsearch_database_search_view_get_entry_for_idx(view, 0));
+    fsearch_database_search_view_remove(view, removed, NULL, DATABASE_INDEX_PROPERTY_FLAG_ALL, FALSE);
+    g_atomic_int_inc(&events.generation);
+    fsearch_database_index_store_unlock(store);
+    g_assert_true(results_model_refresh(model, COUNT - 1, events.generation));
     g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, COUNT - 1);
     g_assert_null(g_list_model_get_item(G_LIST_MODEL(model), COUNT - 1));
-    results_model_refresh(model, COUNT, events.generation);
+    g_autoptr(GtkBitset) shifted = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(model));
+    g_assert_cmpuint(gtk_bitset_get_size(shifted), ==, 2);
+    g_assert_true(gtk_bitset_contains(shifted, COUNT - 2));
+    g_assert_true(gtk_bitset_contains(shifted, COUNT - 3));
+    fsearch_database_index_store_lock(store);
+    fsearch_database_search_view_add(view, removed, NULL, DATABASE_INDEX_PROPERTY_FLAG_ALL);
+    g_atomic_int_inc(&events.generation);
+    fsearch_database_index_store_unlock(store);
+    g_assert_true(results_model_refresh(model, COUNT, events.generation));
+    g_autoptr(GtkBitset) restored = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(model));
+    g_assert_cmpuint(gtk_bitset_get_size(restored), ==, 2);
+    g_assert_true(gtk_bitset_contains(restored, COUNT - 1));
+    g_assert_true(gtk_bitset_contains(restored, COUNT - 2));
+    /* Metadata reordering removes/reinserts the same selected identity. */
+    g_autoptr(DynamicArray) updated = darray_new(1);
+    fsearch_database_index_store_lock(store);
+    darray_add_item(updated, fsearch_database_search_view_get_entry_for_idx(view, COUNT - 1));
+    fsearch_database_search_view_remove(view, updated, NULL, DATABASE_INDEX_PROPERTY_FLAG_SIZE, FALSE);
+    fsearch_database_search_view_add(view, updated, NULL, DATABASE_INDEX_PROPERTY_FLAG_SIZE);
+    g_atomic_int_inc(&events.generation);
+    fsearch_database_index_store_unlock(store);
+    g_assert_true(results_model_refresh(model, COUNT, events.generation));
+    g_assert_true(gtk_selection_model_is_selected(GTK_SELECTION_MODEL(model), COUNT - 1));
     g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(model)), ==, COUNT);
     g_autoptr(GObject) grown = g_list_model_get_item(G_LIST_MODEL(model), COUNT - 1);
     g_assert_nonnull(grown);

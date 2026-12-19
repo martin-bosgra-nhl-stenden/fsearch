@@ -419,6 +419,36 @@ fsearch_database_chunked_array_find(FsearchDatabaseChunkedArray *self, FsearchDa
     return NULL;
 }
 
+bool
+fsearch_database_chunked_array_get_index(FsearchDatabaseChunkedArray *self, FsearchDatabaseEntry *entry, uint32_t *position) {
+    if (!self->num_entries) return false;
+    uint32_t chunk_idx, entry_idx;
+    DynamicArray *chunk = get_chunk_for_entry(self, entry, &chunk_idx);
+    if (darray_binary_search_with_data(chunk, entry, self->entry_comp_func, self->compare_context, &entry_idx)
+        && darray_get_item(chunk, entry_idx) == entry) {
+        for (uint32_t i = 0; i < chunk_idx; i++) {
+            entry_idx += darray_get_num_items(darray_get_item(self->chunks, i));
+        }
+        *position = entry_idx;
+        return true;
+    }
+    /* A comparator may have ties (e.g. overlapping indexed locations).
+     * Fall back to an exact identity search, never a comparator-equal file. */
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < darray_get_num_items(self->chunks); i++) {
+        DynamicArray *candidate = darray_get_item(self->chunks, i);
+        uint32_t n = darray_get_num_items(candidate);
+        for (uint32_t j = 0; j < n; j++) {
+            if (darray_get_item(candidate, j) == entry) {
+                *position = offset + j;
+                return true;
+            }
+        }
+        offset += n;
+    }
+    return false;
+}
+
 FsearchDatabaseEntry *
 fsearch_database_chunked_array_find_slow(FsearchDatabaseChunkedArray *self, FsearchDatabaseEntry *entry) {
     for (uint32_t i = 0; i < darray_get_num_items(self->chunks); ++i) {

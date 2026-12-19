@@ -247,10 +247,16 @@ update_status(AppState *s) {
     }
 }
 
-static void
+static gboolean
 publish_results(AppState *s, guint total, guint files, guint folders, gint generation,
                 GtkBitset *selection, gboolean scroll_to_first) {
+    gboolean refresh = !scroll_to_first && g_list_model_get_n_items(G_LIST_MODEL(s->rows));
+    gboolean was_valid = s->results_valid;
     s->results_valid = FALSE;
+    if (refresh && !results_model_refresh(s->rows, total, generation)) {
+        s->results_valid = was_valid;
+        return FALSE;
+    }
     s->total = total;
     s->files = files;
     s->folders = folders;
@@ -258,10 +264,7 @@ publish_results(AppState *s, guint total, guint files, guint folders, gint gener
     if (s->context) {
         gtk_popover_popdown(s->context);
     }
-    if (!scroll_to_first && g_list_model_get_n_items(G_LIST_MODEL(s->rows))) {
-        results_model_refresh(s->rows, total, generation);
-    }
-    else {
+    if (!refresh) {
         gboolean replace = g_list_model_get_n_items(G_LIST_MODEL(s->rows)) > 0;
         if (replace) {
             gtk_column_view_set_model(s->view, NULL);
@@ -290,6 +293,7 @@ publish_results(AppState *s, guint total, guint files, guint folders, gint gener
     }
     update_status(s);
     update_actions(s);
+    return TRUE;
 }
 
 static void clear_results(AppState *s) {
@@ -509,7 +513,7 @@ refresh_results(AppState *s) {
     }
 
     if (info) {
-        publish_results(s, fsearch_database_search_info_get_num_entries(info),
+        return publish_results(s, fsearch_database_search_info_get_num_entries(info),
                         fsearch_database_search_info_get_num_files(info),
                         fsearch_database_search_info_get_num_folders(info), generation, NULL, FALSE);
     }
@@ -535,6 +539,8 @@ static gboolean monitor_tick(gpointer data) {
         gtk_label_set_text(s->scan_status, text);
     }
     if (!refresh_results(s)) {
+        if (s->results_valid && !s->busy && !s->pending_search && !s->pending_index)
+            results_model_sync_selection(s->rows);
         update_actions(s);
     }
     return G_SOURCE_CONTINUE;

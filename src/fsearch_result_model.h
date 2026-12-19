@@ -10,6 +10,7 @@ typedef struct {
     GIcon *icon;
     GHashTable *highlights;
     gint64 bytes, mtime;
+    gboolean folder;
 } Row;
 #define FSEARCH_TYPE_RESULT_ITEM (fsearch_result_item_get_type())
 G_DECLARE_FINAL_TYPE(FsearchResultItem, fsearch_result_item, FSEARCH, RESULT_ITEM, GObject)
@@ -20,7 +21,8 @@ typedef struct _ResultsModel ResultsModel;
 GType results_model_get_type(void);
 ResultsModel *results_model_new(guint view_id, gint *live_generation);
 void results_model_reset(ResultsModel *model, FsearchDatabaseIndexStore *store, guint count, gint generation);
-void results_model_refresh(ResultsModel *model, guint count, gint generation);
+gboolean results_model_refresh(ResultsModel *model, guint count, gint generation);
+void results_model_sync_selection(ResultsModel *model);
 void results_model_notify_items(ResultsModel *model);
 guint64 results_model_get_requests(ResultsModel *model);
 guint64 results_model_get_materialized(ResultsModel *model);

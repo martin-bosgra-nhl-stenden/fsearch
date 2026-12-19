@@ -69,6 +69,10 @@ fsearch_database_chunked_array_remove_marked_folders(FsearchDatabaseChunkedArray
 FsearchDatabaseEntry *
 fsearch_database_chunked_array_find(FsearchDatabaseChunkedArray *self, FsearchDatabaseEntry *entry);
 
+/* Returns the position of this exact entry in the sorted chunks. */
+bool
+fsearch_database_chunked_array_get_index(FsearchDatabaseChunkedArray *self, FsearchDatabaseEntry *entry, uint32_t *position);
+
 FsearchDatabaseEntry *
 fsearch_database_chunked_array_get_entry(FsearchDatabaseChunkedArray *self, uint32_t idx);
 
