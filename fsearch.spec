@@ -1,6 +1,6 @@
 Name:           fsearch
 Version:        0.3
-Release:        2.local%{?dist}
+Release:        3.local%{?dist}
 Summary:        Fast graphical file search utility
 
 License:        GPL-2.0-or-later AND CC-BY-SA-4.0
