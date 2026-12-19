@@ -622,8 +622,8 @@ test_desktop_integration(void) {
     g_autoptr(GFile) from_uri = g_file_new_for_uri(uri);
     g_assert_true(g_file_equal(file, from_uri));
 
-    g_autoptr(GVariant) modern = fsearch_sushi_preview_parameters(uri, "wayland:handle", "token", FALSE);
-    g_autoptr(GVariant) legacy = fsearch_sushi_preview_parameters(uri, "x11:123", NULL, TRUE);
+    g_autoptr(GVariant) modern = fsearch_sushi_preview_parameters(uri, "wayland:handle", "token", FALSE, TRUE);
+    g_autoptr(GVariant) legacy = fsearch_sushi_preview_parameters(uri, "x11:123", NULL, TRUE, TRUE);
     g_autoptr(GVariant) properties = fsearch_file_manager_properties_parameters(uri, NULL);
     const char *preview_uri, *parent, *token;
     gboolean toggle = FALSE;
@@ -638,6 +638,30 @@ test_desktop_integration(void) {
     g_assert_cmpstr(preview_uri, ==, uri);
     g_assert_cmpstr(parent, ==, "x11:123");
     g_assert_true(toggle);
+    g_autoptr(GVariant) modern_update = fsearch_sushi_preview_parameters(uri, "wayland:handle", NULL, FALSE, FALSE);
+    g_autoptr(GVariant) legacy_update = fsearch_sushi_preview_parameters(uri, "x11:123", NULL, TRUE, FALSE);
+    g_variant_get(modern_update, "(&s&sb&s)", &preview_uri, &parent, &toggle, &token);
+    g_assert_cmpstr(preview_uri, ==, uri);
+    g_assert_cmpstr(parent, ==, "wayland:handle");
+    g_assert_cmpstr(token, ==, "");
+    g_assert_false(toggle);
+    g_variant_get(legacy_update, "(&s&sb)", &preview_uri, &parent, &toggle);
+    g_assert_cmpstr(preview_uri, ==, uri);
+    g_assert_cmpstr(parent, ==, "x11:123");
+    g_assert_false(toggle);
+
+    g_autoptr(GVariant) ours = g_variant_new_parsed("{'ParentHandle': <'wayland:handle'>, 'Visible': <true>}");
+    g_autoptr(GVariant) other = g_variant_new_parsed("{'ParentHandle': <'wayland:other'>}");
+    g_autoptr(GVariant) closed = g_variant_new_parsed("{'Visible': <false>}");
+    g_autoptr(GVariant) generic = g_variant_new_parsed("{'ParentHandle': <'x11:0'>}");
+    g_autoptr(GVariant) visible = g_variant_new_parsed("{'Visible': <true>}");
+    g_assert_true(fsearch_sushi_preview_active(ours, "wayland:handle", FALSE));
+    g_assert_false(fsearch_sushi_preview_active(ours, NULL, FALSE));
+    g_assert_false(fsearch_sushi_preview_active(other, "wayland:handle", TRUE));
+    g_assert_false(fsearch_sushi_preview_active(closed, "wayland:handle", TRUE));
+    g_assert_false(fsearch_sushi_preview_active(generic, "x11:0", FALSE));
+    g_assert_true(fsearch_sushi_preview_active(visible, "wayland:handle", TRUE));
+    g_assert_false(fsearch_sushi_preview_active(visible, "wayland:handle", FALSE));
     g_assert_true(g_variant_is_of_type(properties, G_VARIANT_TYPE("(ass)")));
     g_auto(GStrv) property_uris = NULL;
     g_variant_get(properties, "(^as&s)", &property_uris, &token);
