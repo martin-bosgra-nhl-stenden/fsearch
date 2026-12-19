@@ -11,6 +11,7 @@
 #include "fsearch_database_job.h"
 #include "fsearch_result_model.h"
 #include "fsearch_database_search_view.h"
+#include "fsearch_desktop_integration.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilterManager, fsearch_filter_manager_unref)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilter, fsearch_filter_unref)
@@ -611,10 +612,45 @@ test_index_and_clipboard(void) {
 
 }
 
+static void
+test_desktop_integration(void) {
+    const char *path = "/tmp/Sushi preview #1 – é.png";
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_autofree char *uri = g_file_get_uri(file);
+    g_assert_nonnull(strstr(uri, "%20"));
+    g_assert_nonnull(strstr(uri, "%23"));
+    g_autoptr(GFile) from_uri = g_file_new_for_uri(uri);
+    g_assert_true(g_file_equal(file, from_uri));
+
+    g_autoptr(GVariant) modern = fsearch_sushi_preview_parameters(uri, "wayland:handle", "token", FALSE);
+    g_autoptr(GVariant) legacy = fsearch_sushi_preview_parameters(uri, "x11:123", NULL, TRUE);
+    g_autoptr(GVariant) properties = fsearch_file_manager_properties_parameters(uri, NULL);
+    const char *preview_uri, *parent, *token;
+    gboolean toggle = FALSE;
+    g_assert_true(g_variant_is_of_type(modern, G_VARIANT_TYPE("(ssbs)")));
+    g_variant_get(modern, "(&s&sb&s)", &preview_uri, &parent, &toggle, &token);
+    g_assert_cmpstr(preview_uri, ==, uri);
+    g_assert_cmpstr(parent, ==, "wayland:handle");
+    g_assert_cmpstr(token, ==, "token");
+    g_assert_true(toggle);
+    g_assert_true(g_variant_is_of_type(legacy, G_VARIANT_TYPE("(ssb)")));
+    g_variant_get(legacy, "(&s&sb)", &preview_uri, &parent, &toggle);
+    g_assert_cmpstr(preview_uri, ==, uri);
+    g_assert_cmpstr(parent, ==, "x11:123");
+    g_assert_true(toggle);
+    g_assert_true(g_variant_is_of_type(properties, G_VARIANT_TYPE("(ass)")));
+    g_auto(GStrv) property_uris = NULL;
+    g_variant_get(properties, "(^as&s)", &property_uris, &token);
+    g_assert_cmpuint(g_strv_length(property_uris), ==, 1);
+    g_assert_cmpstr(property_uris[0], ==, uri);
+    g_assert_cmpstr(token, ==, "");
+}
+
 int
 main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/frontend/selection", test_selection);
+    g_test_add_func("/frontend/desktop-integration", test_desktop_integration);
     g_test_add_func("/frontend/index-and-clipboard", test_index_and_clipboard);
     return g_test_run();
 }

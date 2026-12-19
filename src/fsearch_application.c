@@ -1,6 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <config.h>
 #include <adwaita.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/wayland/gdkwayland.h>
+#endif
+#ifdef GDK_WINDOWING_X11
+#include <gdk/x11/gdkx.h>
+#endif
 #include <glib/gstdio.h>
 #include <glib/gi18n.h>
 #include <locale.h>
@@ -13,6 +19,7 @@
 #include "fsearch_result_model.h"
 #include "fsearch_database_job.h"
 #include "fsearch_application_preferences.h"
+#include "fsearch_desktop_integration.h"
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilterManager, fsearch_filter_manager_unref)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FsearchFilter, fsearch_filter_unref)
@@ -204,6 +211,7 @@ static gboolean refresh_results(AppState *s);
 static void context_popup(AppState *s, const GdkRectangle *rect);
 static void request_index(AppState *s);
 static void update_actions(AppState *s);
+static void desktop_integration_close(GtkWindow *window);
 static void toast(AppState *s, const char *message) {
     adw_toast_overlay_add_toast(s->toasts, adw_toast_new(message));
 }
@@ -562,6 +570,7 @@ static gboolean close_requested(GtkWindow *window, gpointer data) {
     g_autoptr(GError) error = NULL;
     if (!save_settings(s, &error)) g_printerr("Settings: %s\n", error->message);
     s->closing = TRUE;
+    desktop_integration_close(window);
     g_clear_handle_id(&s->context_cleanup_id, g_source_remove);
     g_clear_pointer(&s->context_snapshot, g_bytes_unref);
     if (s->clipboard_cancel) g_cancellable_cancel(s->clipboard_cancel);
@@ -791,6 +800,191 @@ launch_file(AppState *s, const char *path, gboolean reveal, gboolean mouse) {
                                         G_APP_LAUNCH_CONTEXT(context), launch_complete, request);
     }
 }
+/* The desktop services own their own preview/properties windows. Do not
+ * block GTK, change the index, or apply the configured after-open action. */
+#define SUSHI_BUS "org.gnome.NautilusPreviewer"
+#define SUSHI_PATH "/org/gnome/NautilusPreviewer"
+#define SUSHI_INTERFACE "org.gnome.NautilusPreviewer2"
+#define SUSHI_HANDLE_KEY "fsearch-sushi-handle"
+#define SUSHI_PENDING_KEY "fsearch-sushi-pending"
+#define DESKTOP_CLOSING_KEY "fsearch-desktop-closing"
+
+typedef struct {
+    guint refs;
+    GWeakRef window;
+    GDBusConnection *bus;
+    GdkAppLaunchContext *launch_context;
+    char *uri, *parent, *token;
+    gboolean preview, legacy;
+} DesktopRequest;
+
+static DesktopRequest *
+desktop_request_ref(DesktopRequest *request) {
+    request->refs++;
+    return request;
+}
+
+static void
+desktop_request_unref(gpointer data) {
+    DesktopRequest *request = data;
+    if (--request->refs) return;
+    g_autoptr(GtkWindow) window = g_weak_ref_get(&request->window);
+    if (window && request->preview)
+        g_object_set_data(G_OBJECT(window), SUSHI_PENDING_KEY, NULL);
+    g_weak_ref_clear(&request->window);
+    g_clear_object(&request->bus);
+    g_clear_object(&request->launch_context);
+    g_free(request->uri);
+    g_free(request->parent);
+    g_free(request->token);
+    g_free(request);
+}
+
+static void desktop_request_send(DesktopRequest *request);
+
+static void
+desktop_request_done(GObject *source, GAsyncResult *result, gpointer data) {
+    DesktopRequest *request = data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GVariant) reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    /* GNOME 51 accepts a fourth activation-token argument. Older Sushi
+     * implements the same interface with three arguments. Retry only
+     * on an argument mismatch, not on a general service failure. */
+    if (request->preview && !request->legacy &&
+        g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS)) {
+        request->legacy = TRUE;
+        if (request->token) {
+            g_app_launch_context_launch_failed(G_APP_LAUNCH_CONTEXT(request->launch_context), request->token);
+            g_clear_pointer(&request->token, g_free);
+        }
+        desktop_request_send(request);
+    }
+    else if (!reply) {
+        if (request->token)
+            g_app_launch_context_launch_failed(G_APP_LAUNCH_CONTEXT(request->launch_context), request->token);
+        g_autoptr(GtkWindow) window = g_weak_ref_get(&request->window);
+        if (window && gtk_window_get_application(window) &&
+            !g_object_get_data(G_OBJECT(window), DESKTOP_CLOSING_KEY)) {
+            GtkWidget *content = adw_application_window_get_content(ADW_APPLICATION_WINDOW(window));
+            if (ADW_IS_TOAST_OVERLAY(content)) {
+                const char *message;
+                g_autofree char *detail = NULL;
+                if (request->preview &&
+                    (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
+                     g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER))) {
+                    message = _("Sushi is unavailable. Install the sushi package to preview files.");
+                }
+                else {
+                    detail = g_strdup_printf(request->preview ? _("Could not preview file: %s") :
+                                             _("Could not show file properties: %s"),
+                                             error ? error->message : _("Unknown error"));
+                    message = detail;
+                }
+                adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(content), adw_toast_new(message));
+            }
+        }
+    }
+    desktop_request_unref(request);
+}
+
+static void
+desktop_request_send(DesktopRequest *request) {
+    g_autoptr(GtkWindow) window = g_weak_ref_get(&request->window);
+    if (!window || !gtk_window_get_application(window) ||
+        g_object_get_data(G_OBJECT(window), DESKTOP_CLOSING_KEY)) return;
+    if (request->preview) {
+        const char *parent = request->parent ? request->parent : "x11:0";
+        GVariant *args = fsearch_sushi_preview_parameters(request->uri, parent, request->token, request->legacy);
+        g_dbus_connection_call(request->bus, SUSHI_BUS, SUSHI_PATH, SUSHI_INTERFACE,
+                               "ShowFile", args, NULL, G_DBUS_CALL_FLAGS_NONE, 10000,
+                               NULL, desktop_request_done, desktop_request_ref(request));
+    }
+    else {
+        g_dbus_connection_call(request->bus, "org.freedesktop.FileManager1",
+                               "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1",
+                               "ShowItemProperties", fsearch_file_manager_properties_parameters(request->uri, request->token),
+                               NULL, G_DBUS_CALL_FLAGS_NONE, 10000,
+                               NULL, desktop_request_done, desktop_request_ref(request));
+    }
+}
+
+#ifdef GDK_WINDOWING_WAYLAND
+static void
+desktop_handle_exported(GdkToplevel *toplevel, const char *handle, gpointer data) {
+    DesktopRequest *request = data;
+    g_autoptr(GtkWindow) window = g_weak_ref_get(&request->window);
+    if (!window || g_object_get_data(G_OBJECT(window), DESKTOP_CLOSING_KEY)) {
+        if (handle && !gdk_surface_is_destroyed(GDK_SURFACE(toplevel)))
+            gdk_wayland_toplevel_drop_exported_handle(toplevel, handle);
+        return;
+    }
+    if (handle) {
+        /* Reuse this handle while the FSearch surface is alive so Sushi
+         * stays transient for it, including after the D-Bus reply. */
+        g_object_set_data_full(G_OBJECT(toplevel), SUSHI_HANDLE_KEY, g_strdup(handle), g_free);
+        request->parent = g_strdup_printf("wayland:%s", handle);
+    }
+    desktop_request_send(request);
+}
+#endif
+
+static void
+desktop_integration_close(GtkWindow *window) {
+    g_object_set_data(G_OBJECT(window), DESKTOP_CLOSING_KEY, GINT_TO_POINTER(1));
+#ifdef GDK_WINDOWING_WAYLAND
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    if (surface && GDK_IS_WAYLAND_TOPLEVEL(surface)) {
+        const char *handle = g_object_get_data(G_OBJECT(surface), SUSHI_HANDLE_KEY);
+        if (handle) {
+            gdk_wayland_toplevel_drop_exported_handle(GDK_TOPLEVEL(surface), handle);
+            g_object_set_data(G_OBJECT(surface), SUSHI_HANDLE_KEY, NULL);
+        }
+    }
+#endif
+}
+
+static void
+desktop_file_action(AppState *s, const char *path, gboolean preview) {
+    if (preview && g_object_get_data(G_OBJECT(s->window), SUSHI_PENDING_KEY)) return;
+    GDBusConnection *bus = g_application_get_dbus_connection(G_APPLICATION(s->app));
+    if (!bus) {
+        toast(s, _("No desktop session bus is available."));
+        return;
+    }
+    DesktopRequest *request = g_new0(DesktopRequest, 1);
+    request->refs = 1;
+    g_weak_ref_init(&request->window, s->window);
+    request->bus = g_object_ref(bus);
+    request->preview = preview;
+    request->launch_context = gdk_display_get_app_launch_context(gtk_widget_get_display(GTK_WIDGET(s->window)));
+    request->token = g_app_launch_context_get_startup_notify_id(G_APP_LAUNCH_CONTEXT(request->launch_context), NULL, NULL);
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    request->uri = g_file_get_uri(file);
+    if (preview) {
+        g_object_set_data(G_OBJECT(s->window), SUSHI_PENDING_KEY, GINT_TO_POINTER(1));
+        GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(s->window));
+        (void)surface;
+#ifdef GDK_WINDOWING_WAYLAND
+        if (surface && GDK_IS_WAYLAND_TOPLEVEL(surface)) {
+            const char *handle = g_object_get_data(G_OBJECT(surface), SUSHI_HANDLE_KEY);
+            if (handle) {
+                request->parent = g_strdup_printf("wayland:%s", handle);
+            }
+            else if (gdk_wayland_toplevel_export_handle(GDK_TOPLEVEL(surface),
+                                                        desktop_handle_exported, request, desktop_request_unref)) {
+                return; /* The export callback now owns this reference. */
+            }
+        }
+#endif
+#ifdef GDK_WINDOWING_X11
+        if (surface && GDK_IS_X11_SURFACE(surface))
+            request->parent = g_strdup_printf("x11:%lx", (unsigned long)gdk_x11_surface_get_xid(surface));
+#endif
+    }
+    desktop_request_send(request);
+    desktop_request_unref(request);
+}
+
 static GObject *one_selected(AppState *s) {
     if (!results_current(s)) return NULL;
     g_autoptr(GtkBitset) selected = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(s->selection));
@@ -804,8 +998,10 @@ static void update_actions(AppState *s) {
     g_autoptr(GtkBitset) bits = gtk_selection_model_get_selection(GTK_SELECTION_MODEL(s->selection));
     guint64 count = gtk_bitset_get_size(bits);
     gboolean ready = results_current(s);
-    const char *names[] = {"open", "folder", "copy-path", "copy-files", "select-all", "clear-selection", "invert-selection"};
+    const char *names[] = {"open", "folder", "preview", "properties", "copy-path", "copy-files",
+                           "select-all", "clear-selection", "invert-selection"};
     gboolean enabled[] = {ready && count == 1, ready && count == 1,
+                         ready && count == 1, ready && count == 1,
                          ready && count > 0 && !s->clipboard_cancel, ready && count > 0 && !s->clipboard_cancel,
                          ready && s->total > 0, ready && count > 0, ready && s->total > 0};
     for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
@@ -871,10 +1067,10 @@ context_snapshot_ready(GObject *source, GAsyncResult *result, gpointer data) {
     }
     else if (snapshot && s->context_open && !s->pending_index && !s->pending_search) {
         s->context_snapshot = g_steal_pointer(&snapshot);
-        const char *names[] = {"open", "folder", "copy", "copy-name", "copy-path", "copy-full-path", "copy-all"};
+        const char *names[] = {"open", "folder", "preview", "properties", "copy", "copy-name", "copy-path", "copy-full-path", "copy-all"};
         for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
             GAction *action = g_action_map_lookup_action(G_ACTION_MAP(s->context_actions), names[i]);
-            g_simple_action_set_enabled(G_SIMPLE_ACTION(action), i >= 2 || s->context_count == 1);
+            g_simple_action_set_enabled(G_SIMPLE_ACTION(action), i >= 4 || s->context_count == 1);
         }
         update_actions(s);
     }
@@ -1008,10 +1204,14 @@ context_action(GSimpleAction *action, GVariant *parameter, gpointer data) {
         return;
     }
     const char *name = g_action_get_name(G_ACTION(action));
-    if (g_str_equal(name, "open") || g_str_equal(name, "folder")) {
+    if (g_str_equal(name, "open") || g_str_equal(name, "folder") ||
+        g_str_equal(name, "preview") || g_str_equal(name, "properties")) {
         if (s->context_count == 1) {
             const char *path = g_bytes_get_data(s->context_snapshot, NULL);
-            launch_file(s, path, g_str_equal(name, "folder"), FALSE);
+            if (g_str_equal(name, "preview") || g_str_equal(name, "properties"))
+                desktop_file_action(s, path, g_str_equal(name, "preview"));
+            else
+                launch_file(s, path, g_str_equal(name, "folder"), FALSE);
         }
         return;
     }
@@ -1082,7 +1282,33 @@ static void action_dispatch(GSimpleAction *action, GVariant *parameter, gpointer
     if (!r || !results_current(s)) return;
     if (g_str_equal(name, "open")) launch_file(s, r->full, FALSE, FALSE);
     else if (g_str_equal(name, "folder")) launch_file(s, r->full, TRUE, FALSE);
+    else if (g_str_equal(name, "preview") || g_str_equal(name, "properties"))
+        desktop_file_action(s, r->full, g_str_equal(name, "preview"));
 }
+
+/* Capture Space before GtkColumnView's native selection binding, only
+ * within the result view. Search entry typing and menu keys are unchanged. */
+static gboolean
+result_desktop_key(GtkEventControllerKey *controller, guint keyval, guint keycode,
+                   GdkModifierType modifiers, gpointer data) {
+    (void)controller; (void)keycode;
+    AppState *s = data;
+    if (s->context_open || s->closing) return FALSE;
+    modifiers &= gtk_accelerator_get_default_mod_mask();
+    const char *name = NULL;
+    if (keyval == GDK_KEY_space && modifiers == 0) name = "preview";
+    else if ((keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) && modifiers == GDK_ALT_MASK) name = "properties";
+    if (!name) return FALSE;
+    /* Don't let Space toggle away a single selection during a pending
+     * monitored refresh. Attempt a non-blocking refresh first. */
+    g_autoptr(GtkBitset) selected = gtk_selection_model_get_selection(s->selection);
+    if (gtk_bitset_get_size(selected) != 1) return FALSE;
+    if (!results_current(s)) refresh_results(s);
+    if (g_action_group_get_action_enabled(G_ACTION_GROUP(s->app), name))
+        g_action_group_activate_action(G_ACTION_GROUP(s->app), name, NULL);
+    return TRUE;
+}
+
 static void search_option(GSimpleAction *action, GVariant *value, gpointer data) {
     AppState *s = data; gboolean enabled = g_variant_get_boolean(value);
     const char *name = g_action_get_name(G_ACTION(action));
@@ -1239,6 +1465,8 @@ static void activate(GtkApplication *app, gpointer data) {
     add_action(s, "about", G_CALLBACK(action_dispatch), NULL);
     add_action(s, "open", G_CALLBACK(action_dispatch), NULL);
     add_action(s, "folder", G_CALLBACK(action_dispatch), "<Primary>Return");
+    add_action(s, "preview", G_CALLBACK(action_dispatch), NULL);
+    add_action(s, "properties", G_CALLBACK(action_dispatch), NULL);
     add_action(s, "copy-path", G_CALLBACK(action_dispatch), "<Primary><Shift>c");
     add_action(s, "copy-files", G_CALLBACK(action_dispatch), NULL);
     /* Ctrl+A remains native to GtkColumnView and GtkSearchEntry depending on focus. */
@@ -1297,6 +1525,8 @@ static void activate(GtkApplication *app, gpointer data) {
     static const GActionEntry context_entries[] = {
         {.name = "open", .activate = context_action},
         {.name = "folder", .activate = context_action},
+        {.name = "preview", .activate = context_action},
+        {.name = "properties", .activate = context_action},
         {.name = "copy", .activate = context_action},
         {.name = "copy-name", .activate = context_action},
         {.name = "copy-path", .activate = context_action},
@@ -1315,6 +1545,10 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_shortcut_controller_add_shortcut(shortcuts, gtk_shortcut_new(
         gtk_keyval_trigger_new(GDK_KEY_c, GDK_CONTROL_MASK), gtk_named_action_new("app.copy-files")));
     gtk_widget_add_controller(GTK_WIDGET(s->view), GTK_EVENT_CONTROLLER(shortcuts));
+    GtkEventController *result_keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(result_keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(result_keys, "key-pressed", G_CALLBACK(result_desktop_key), s);
+    gtk_widget_add_controller(GTK_WIDGET(s->view), result_keys);
     gtk_popover_set_has_arrow(s->context, FALSE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(s->view));
     gtk_stack_add_named(GTK_STACK(s->stack), scroll, "results");

@@ -82,6 +82,16 @@
         <attribute name="label" translatable="yes">_Open Folder</attribute>
         <attribute name="action">result.folder</attribute>
       </item>
+      <item>
+        <attribute name="label" translatable="yes">Pre_view</attribute>
+        <attribute name="action">result.preview</attribute>
+        <attribute name="accel">space</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">P_roperties</attribute>
+        <attribute name="action">result.properties</attribute>
+        <attribute name="accel">&lt;Alt&gt;Return</attribute>
+      </item>
     </section>
     <section>
       <item>
