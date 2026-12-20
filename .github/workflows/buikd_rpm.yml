@@ -16,7 +16,7 @@ jobs:
       - name: Install packaging tools
         run: |
           dnf -y install git rpm-build redhat-rpm-config \
-            dnf5-plugins meson-rpm-macros ninja-build tar gzip
+            dnf5-plugins meson-srpm-macros ninja-build tar gzip
 
       - uses: actions/checkout@v6
 
